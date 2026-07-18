@@ -1,0 +1,62 @@
+# HTCondor submit file for a verl GRPO run (single OR quiz variant).
+#
+# Variables passed by submit_train_grpo.sh:
+#   variant   "single" or "quiz" — picks dataset path, budgets, reward fn
+#   dataset   gsm8k | math12k | math500 | svamp
+#   n_gpus    1 for 1.5B
+#   model     HuggingFace model id or local path
+#   lp_alpha  0 = standard reward; >0 = length-penalized variant
+#   seed      verl data-loader / FSDP seed (default 42, matches verl default)
+#   l1_mode   off | exact | max — selects L1 reward formulation
+#
+# Container: verlai/verl:vllm012.latest — has torch + vllm + transformers
+# preinstalled; we pip-install verl on top.
+
+universe        = container
+container_image = docker://verlai/verl:vllm012.latest
+
+executable   = train_grpo.sh
+initial_dir  = $(results_dir)
+arguments    = $(variant) $(dataset) $(run_name) $(model) $(lp_alpha) $(seed) $(l1_mode)
+
+log    = ../../$(log_dir)/job.log
+output = ../../$(log_dir)/job.out
+error  = ../../$(log_dir)/job.err
+
+stream_output           = true
+# Stream stderr too: held jobs never transfer files (ON_EXIT), so without
+# this every traceback / [mv-safe] flight-recorder line on stderr is lost
+# exactly when a job dies — the failure mode of the July 2026 post-mortem.
+stream_error            = true
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT
+transfer_input_files    = .env, train_grpo.sh, chtc_ckpt_tar_name.sh
+# Explicit allowlist — HTCondor's default is "all top-level files modified
+# in scratch", which can include the verl checkpoint dir if it lands there.
+# Force only the placeholder tarball back to home (~20 GB quota); the real
+# ckpt is on /staging.
+transfer_output_files   = checkpoint.tar.gz
+
+# Compute. Sized for Qwen2.5-Math-1.5B GRPO with FSDP CPU offload.
+request_cpus   = 4
+request_memory = 150GB
+# 300 GB so a verl checkpoint save (sharded model + FSDP optim state +
+# Ray object spills + HF/pip caches) doesn't exceed scratch quota mid-run.
+# The previous 150 GB was too tight at peak (3 ckpts briefly co-exist
+# during save_freq pruning).
+request_disk   = 120GB
+
+request_gpus = $(n_gpus)
+# GPU memory floor is parametric: submit_train_grpo.sh passes gpu_mem_mb.
+# Defaults to 40000 (40GB) when unset, so 1.5B runs schedule as before.
+# Larger models (Gemma-2, Llama-3.2-3B) pass 80000 to require an 80GB card.
+require_gpus = (GlobalMemoryMb >= $(gpu_mem_mb:40000)) && (Capability >= 8.0)
+requirements = (Target.HasCHTCStaging == true) && (Target.CUDADriverVersion >= 12.1)
+
++WantGPULab   = true
++WantFlocking = false
++WantGlidein  = false
++WantSSHD     = true
++GPUJobLength = "medium"
+
+queue 1

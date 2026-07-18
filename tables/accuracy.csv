@@ -1,0 +1,7 @@
+dataset,fmt,budget,tag,base,42,123,456,mean,std
+gsm8k,single,default,base,0.8522,,,,,
+gsm8k,single,default,quiz,,0.8575,0.8643,0.8613,0.8610,0.0034
+gsm8k,single,default,single,,0.8605,0.8605,0.8628,0.8613,0.0013
+gsm8k,single,default,single-l1exact,,0.8552,0.8491,0.8544,0.8529,0.0033
+gsm8k,single,default,single-l1max,,0.8666,0.8643,0.8605,0.8638,0.0031
+gsm8k,single,default,single-lp,,0.7991,0.8059,0.8590,0.8213,0.0328

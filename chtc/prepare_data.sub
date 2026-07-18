@@ -1,0 +1,37 @@
+# HTCondor submit file for the one-shot data-prep job.
+#
+# CPU-only — builds 4 parquets from your existing codebase scripts and
+# pushes them to /staging/$USER/datasets/<dataset>/{single,quiz}/{train,test}.parquet
+# (DATASET defaults to gsm8k; pass via env var to submit_prepare_data.sh).
+#
+# Run from the head node ONCE before the first training submit:
+#     ./submit_prepare_data.sh
+#
+# ~5 min wall time (download + chunking).
+
+universe        = container
+container_image = docker://verlai/verl:vllm012.latest
+
+executable   = prepare_data.sh
+initial_dir  = $(results_dir)
+arguments    = $(dataset)
+
+log    = ../../$(log_dir)/job.log
+output = ../../$(log_dir)/job.out
+error  = ../../$(log_dir)/job.err
+
+stream_output           = true
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT
+transfer_input_files    = .env, prepare_data.sh
+
+request_cpus   = 2
+request_memory = 8GB
+request_disk   = 20GB
+
+requirements = (Target.HasCHTCStaging == true)
+
++WantFlocking = false
++WantGlidein  = false
+
+queue 1

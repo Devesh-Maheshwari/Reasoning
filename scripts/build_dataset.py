@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Generic dataset builder. Supports GSM8K, math12k, MATH-500, SVAMP.
+
+Output schema is identical to what
+`codebase/Single-Question Pipeline/preprocess_gsm8k_base_model.py`
+produces (so every downstream tool — matched-quiz builder, train
+scripts, reward fns, eval scripts — works unchanged):
+
+    {data_source, prompt, ability, reward_model, extra_info}
+
+Each adapter intentionally discards subject / level / type / category
+metadata so the prompt distribution matches GSM8K's minimal-info
+shape. The metadata exists in HF dataset rows, but only
+`question_text` and `ground_truth` are read.
+
+Usage:
+    # GSM8K (both splits, both formats):
+    python scripts/build_dataset.py --dataset gsm8k --out-dir results/datasets/gsm8k
+
+    # MATH-500 (test only):
+    python scripts/build_dataset.py --dataset math500 --out-dir results/datasets/math500
+
+    # math12k (both splits):
+    python scripts/build_dataset.py --dataset math12k --out-dir results/datasets/math12k
+
+    # SVAMP (test only by default; pass --splits train test for both):
+    python scripts/build_dataset.py --dataset svamp --out-dir results/datasets/svamp
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import random
+import re
+import sys
+from pathlib import Path
+from typing import Optional
+
+import datasets
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+QUIZ_BUILDER = REPO_ROOT / "codebase" / "Quiz Format Pipeline" / "create_matched_quiz_dataset_fixed.py"
+
+INSTRUCTION = r"Please reason step by step, and put your final answer within \boxed{} ."
+QUIZ_SIZE = 5
+
+# L1 prompt augmentation suffix. Matches the L1 paper's "Think for N tokens."
+# convention; n_gold is interpolated per-row at build time and also stored in
+# extra_info["n_gold"] for the L1 reward fns to consume at training time.
+L1_PROMPT_TEMPLATE = "Think for {n_gold} tokens."
+
+# Per-dataset default n_max for L1 train/eval, matching the RESP_LEN table in
+# chtc/train_ppo.sh / chtc/train_grpo.sh (gsm8k & svamp train with a 512-token
+# response budget; math12k & math500 problems run longer and train with
+# 1024). L1_N_MAX should equal the trained response budget -- see the
+# "Assumes L1_N_MAX==RESP_LEN at dataset-build time" comment in train_ppo.sh.
+# Used to auto-resolve --l1-n-max when the caller doesn't pass it explicitly.
+DATASET_L1_DEFAULT_N_MAX = {
+    "gsm8k": 512,
+    "svamp": 512,
+    "math12k": 1024,
+    "math500": 1024,
+}
+
+
+# ---------- answer-extraction helpers (no verl dependency) ----------
+
+def _extract_last_boxed(text: str) -> Optional[str]:
+    """Last \\boxed{...} content; one level of brace nesting supported."""
+    text = str(text)
+    idx = text.rfind("\\boxed{")
+    if idx < 0:
+        return None
+    i = idx + len("\\boxed{")
+    depth, start, n = 1, i, len(text)
+    while i < n and depth > 0:
+        c = text[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i]
+        i += 1
+    return None
+
+
+def _gsm8k_extract(answer_text: str) -> str:
+    """GSM8K answers terminate with '#### N'. Fall back to last number."""
+    m = re.search(r"####\s*(-?[0-9.,]+)", str(answer_text))
+    if m:
+        return m.group(1).replace(",", "").strip()
+    nums = re.findall(r"-?\d+(?:,\d{3})*(?:\.\d+)?", str(answer_text))
+    return nums[-1].replace(",", "") if nums else ""
+
+
+def _math_extract(solution_or_answer) -> str:
+    """For MATH-style entries: prefer last \\boxed{}, fall back to raw answer field."""
+    s = str(solution_or_answer)
+    box = _extract_last_boxed(s)
+    if box:
+        # MATH answers are sometimes pure numbers, sometimes LaTeX expressions.
+        # For our reward fn (which uses math_verify with last-boxed fallback)
+        # we just need the boxed *content*.
+        return box.strip()
+    return s.strip()
+
+
+# ---------- adapter registry ----------
+
+ADAPTERS = {
+    "gsm8k": {
+        "data_source": "openai/gsm8k",
+        "hf_id": ("openai/gsm8k", "main"),
+        "splits": ["train", "test"],
+        "question_fn":   lambda ex: ex["question"],
+        "answer_fn":     lambda ex: _gsm8k_extract(ex["answer"]),
+        "raw_answer_fn": lambda ex: ex["answer"],
+    },
+    "math12k": {
+        "data_source": "hiyouga/math12k",
+        "hf_id": ("hiyouga/math12k", None),
+        "splits": ["train", "test"],
+        # math12k columns vary across mirrors; defensive lookups.
+        "question_fn":   lambda ex: ex.get("problem") or ex.get("question") or "",
+        "answer_fn":     lambda ex: _math_extract(ex.get("solution") or ex.get("answer", "")),
+        "raw_answer_fn": lambda ex: ex.get("solution") or ex.get("answer", ""),
+    },
+    "math500": {
+        "data_source": "HuggingFaceH4/MATH-500",
+        "hf_id": ("HuggingFaceH4/MATH-500", None),
+        "splits": ["test"],
+        "question_fn":   lambda ex: ex["problem"],
+        "answer_fn":     lambda ex: ex.get("answer") or _math_extract(ex.get("solution", "")),
+        "raw_answer_fn": lambda ex: ex.get("solution") or ex.get("answer", ""),
+    },
+    "svamp": {
+        "data_source": "ChilleD/SVAMP",
+        "hf_id": ("ChilleD/SVAMP", None),
+        "splits": ["train", "test"],
+        # SVAMP has separate Body (context) and Question (the actual question);
+        # combine them so the prompt has the full word problem.
+        "question_fn":   lambda ex: (
+            f"{ex.get('Body', '') or ex.get('body', '')} "
+            f"{ex.get('Question', '') or ex.get('question', '')}"
+        ).strip(),
+        "answer_fn":     lambda ex: str(ex.get("Answer", ex.get("answer", ""))),
+        "raw_answer_fn": lambda ex: str(ex.get("Answer", ex.get("answer", ""))),
+    },
+}
+
+
+# ---------- builders ----------
+
+def build_single(
+    dataset_name: str,
+    split: str,
+    out_path: Path,
+    *,
+    l1_augment: bool = False,
+    l1_n_min: int = 64,
+    l1_n_max: int = 512,
+    l1_seed: int = 0,
+) -> int:
+    """Build single-format parquet for a dataset/split.
+
+    If l1_augment=True, each row's prompt is suffixed with "Think for N tokens."
+    where N is sampled uniformly from [l1_n_min, l1_n_max], and N is stored in
+    extra_info["n_gold"] for the L1 reward fns to read at training time.
+    The L1 RNG is seeded with (l1_seed, split) so prep is deterministic and
+    cross-seed runs see different N samples when l1_seed varies.
+    """
+    adapter = ADAPTERS[dataset_name]
+    hf_id, hf_cfg = adapter["hf_id"]
+
+    print(f"==> loading {hf_id} (config={hf_cfg!r}) split={split}", flush=True)
+    ds = datasets.load_dataset(hf_id, hf_cfg, split=split) if hf_cfg \
+         else datasets.load_dataset(hf_id, split=split)
+    print(f"    rows: {len(ds)}  columns: {list(ds.column_names)}", flush=True)
+    if len(ds) > 0:
+        print(f"    sample-row keys: {list(ds[0].keys())}", flush=True)
+
+    # random.Random in py3.12 only accepts {None, int, float, str, bytes, bytearray}.
+    # Stringify the (seed, split, dataset) compound key so different splits /
+    # datasets get distinct n_gold sequences while staying deterministic.
+    rng = random.Random(f"l1::{l1_seed}::{split}::{dataset_name}") if l1_augment else None
+    if l1_augment:
+        print(f"    L1-augment ON: n_gold ~ U[{l1_n_min}, {l1_n_max}], "
+              f"prompt suffix={L1_PROMPT_TEMPLATE!r}", flush=True)
+
+    rows: list[dict] = []
+    skipped = 0
+    for idx, ex in enumerate(ds):
+        try:
+            question = str(adapter["question_fn"](ex)).strip()
+            ground_truth = str(adapter["answer_fn"](ex)).strip()
+            raw_answer = str(adapter["raw_answer_fn"](ex))
+        except Exception:
+            skipped += 1
+            continue
+        if not question or not ground_truth:
+            skipped += 1
+            continue
+
+        prompt_content = f"{question} {INSTRUCTION}"
+        extra_info = {
+            "split": split,
+            "index": idx,
+            "answer": raw_answer,
+            "question": question,
+        }
+        if l1_augment:
+            n_gold = rng.randint(l1_n_min, l1_n_max)
+            prompt_content = f"{prompt_content} {L1_PROMPT_TEMPLATE.format(n_gold=n_gold)}"
+            extra_info["n_gold"] = n_gold
+
+        rows.append({
+            "data_source": adapter["data_source"],
+            "prompt": [{"role": "user", "content": prompt_content}],
+            "ability": "math",
+            "reward_model": {"style": "rule", "ground_truth": ground_truth},
+            "extra_info": extra_info,
+        })
+
+    if skipped:
+        print(f"    skipped {skipped} rows (missing question/answer)", flush=True)
+
+    if l1_augment and rows:
+        ngs = [r["extra_info"]["n_gold"] for r in rows]
+        print(
+            f"    L1 n_gold materialized: min={min(ngs)} max={max(ngs)} "
+            f"mean={sum(ngs) / len(ngs):.1f}  (requested range [{l1_n_min}, {l1_n_max}], "
+            f"seed={l1_seed})",
+            flush=True,
+        )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_ds = datasets.Dataset.from_list(rows)
+    out_ds.to_parquet(str(out_path))
+    print(f"    wrote {len(rows)} rows -> {out_path}", flush=True)
+    return len(rows)
+
+
+def default_budget_sweep(n_min: int, n_max: int) -> list[int]:
+    """Doubling sweep from n_min to n_max inclusive (e.g. 64,128,256,512).
+
+    Mirrors the L1 paper's {512,1024,2048,3600}-style accuracy-vs-budget
+    sweep (arxiv 2503.04697, §4 "Evaluation Protocol"), but scaled to THIS
+    dataset's trained range instead of the paper's own -- the paper trained
+    with n_max=4000, our datasets train with much smaller ceilings (see
+    DATASET_L1_DEFAULT_N_MAX). Sweeping past a checkpoint's trained n_max
+    would test it fully out-of-distribution, so the sweep stops at n_max.
+    """
+    budgets = []
+    b = n_min
+    while b < n_max:
+        budgets.append(b)
+        b *= 2
+    if not budgets or budgets[-1] != n_max:
+        budgets.append(n_max)
+    return budgets
+
+
+def build_single_fixed_budgets(
+    dataset_name: str,
+    split: str,
+    out_dir: Path,
+    budgets: list[int],
+) -> dict[int, int]:
+    """Build one fixed-target-length parquet per entry in `budgets`.
+
+    Every row in a given output file gets the SAME n_gold (no per-row
+    sampling) -- this is what the L1 paper's eval protocol actually does: a
+    full eval pass over one such file yields one (target_length, accuracy)
+    point; the collection of points across `budgets` is the accuracy-vs-
+    budget curve (paper's Figure 2). This is distinct from build_single's
+    l1_augment mode, which samples n_gold ~ U[n_min, n_max] per row -- that
+    shape is right for TRAINING (so the policy learns to hit any length in
+    the range) but wrong for reproducing the paper's per-budget accuracy
+    numbers, since a mixed-budget test set can't be attributed to one point
+    on the x-axis.
+
+    Output: out_dir / f"test_T{budget}.parquet" for each budget.
+    Returns {budget: n_rows_written}.
+    """
+    adapter = ADAPTERS[dataset_name]
+    hf_id, hf_cfg = adapter["hf_id"]
+
+    print(f"==> loading {hf_id} (config={hf_cfg!r}) split={split} "
+          f"for fixed-budget eval sweep {budgets}", flush=True)
+    ds = datasets.load_dataset(hf_id, hf_cfg, split=split) if hf_cfg \
+         else datasets.load_dataset(hf_id, split=split)
+
+    examples: list[tuple[int, str, str, str]] = []
+    skipped = 0
+    for idx, ex in enumerate(ds):
+        try:
+            question = str(adapter["question_fn"](ex)).strip()
+            ground_truth = str(adapter["answer_fn"](ex)).strip()
+            raw_answer = str(adapter["raw_answer_fn"](ex))
+        except Exception:
+            skipped += 1
+            continue
+        if not question or not ground_truth:
+            skipped += 1
+            continue
+        examples.append((idx, question, ground_truth, raw_answer))
+    if skipped:
+        print(f"    skipped {skipped} rows (missing question/answer)", flush=True)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    counts: dict[int, int] = {}
+    for budget in budgets:
+        rows = []
+        for idx, question, ground_truth, raw_answer in examples:
+            prompt_content = (
+                f"{question} {INSTRUCTION} {L1_PROMPT_TEMPLATE.format(n_gold=budget)}"
+            )
+            rows.append({
+                "data_source": adapter["data_source"],
+                "prompt": [{"role": "user", "content": prompt_content}],
+                "ability": "math",
+                "reward_model": {"style": "rule", "ground_truth": ground_truth},
+                "extra_info": {
+                    "split": split,
+                    "index": idx,
+                    "answer": raw_answer,
+                    "question": question,
+                    "n_gold": budget,
+                },
+            })
+        out_path = out_dir / f"test_T{budget}.parquet"
+        datasets.Dataset.from_list(rows).to_parquet(str(out_path))
+        print(f"    budget={budget:>5}  wrote {len(rows)} rows -> {out_path}", flush=True)
+        counts[budget] = len(rows)
+
+    return counts
+
+
+def build_quiz(input_parquet: Path, output_parquet: Path) -> int:
+    """Wrap the existing matched-quiz builder + the JSON ground_truth patch.
+
+    The same logic as in chtc/prepare_data.sh is used, just reusable.
+    """
+    spec = importlib.util.spec_from_file_location("quiz_builder", str(QUIZ_BUILDER))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.create_matched_quiz_dataset(
+        input_path=str(input_parquet),
+        output_path=str(output_parquet),
+        questions_per_quiz=QUIZ_SIZE,
+        include_remainder=False,
+    )
+
+    # Post-process: add reward_model.ground_truth (JSON-encoded list) for verl
+    # main_ppo compatibility — the existing builder only writes the plural
+    # ground_truths field.
+    import pandas as pd
+    df = pd.read_parquet(output_parquet)
+    df["reward_model"] = df["reward_model"].apply(
+        lambda rm: {**dict(rm), "ground_truth": json.dumps(list(dict(rm)["ground_truths"]))}
+    )
+    df.to_parquet(output_parquet, index=False)
+    print(f"    wrote {len(df)} quizzes -> {output_parquet}", flush=True)
+    return len(df)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__ or "")
+    p.add_argument("--dataset", required=True, choices=list(ADAPTERS.keys()))
+    p.add_argument("--out-dir", required=True)
+    p.add_argument("--splits", nargs="+", default=None,
+                   help="Override splits (default: dataset-specific, e.g. test only for MATH-500)")
+    p.add_argument("--no-quiz", action="store_true",
+                   help="Build only single-format parquets; skip quiz construction")
+    p.add_argument("--l1-augment", action="store_true",
+                   help="Augment each single-format prompt with 'Think for N tokens.' "
+                        "and add extra_info.n_gold for the L1 reward fns. "
+                        "Implies --no-quiz (L1 is single-only by design).")
+    p.add_argument("--l1-n-min", type=int, default=64,
+                   help="Lower bound (inclusive) for n_gold sampling (default: 64)")
+    p.add_argument("--l1-n-max", type=int, default=None,
+                   help="Upper bound (inclusive) for n_gold sampling. Default: "
+                        "dataset-specific, matching the trained RESP_LEN in "
+                        "train_ppo.sh/train_grpo.sh (512 for gsm8k/svamp, 1024 for "
+                        "math12k/math500 -- see DATASET_L1_DEFAULT_N_MAX).")
+    p.add_argument("--l1-seed", type=int, default=0,
+                   help="Seed for the n_gold sampler (default: 0; vary per training seed "
+                        "if you want N samples to differ across seeds)")
+    p.add_argument("--l1-eval-budgets", type=int, nargs="+", default=None,
+                   help="TEST split only: also build one fixed-n_gold parquet per "
+                        "budget (test_T<budget>.parquet), for the paper-style "
+                        "accuracy-vs-budget eval sweep (arxiv 2503.04697 Fig. 2). "
+                        "Default: doubling sweep from --l1-n-min to --l1-n-max "
+                        "(e.g. 64,128,256,512). Ignored unless --l1-augment is set.")
+    args = p.parse_args()
+
+    if args.l1_augment and args.l1_n_max is None:
+        args.l1_n_max = DATASET_L1_DEFAULT_N_MAX.get(args.dataset, 512)
+        print(f"==> --l1-n-max not set; defaulting to {args.l1_n_max} "
+              f"for dataset={args.dataset!r}", flush=True)
+
+    if args.l1_augment and args.l1_n_min > args.l1_n_max:
+        sys.exit(f"ERROR: --l1-n-min ({args.l1_n_min}) > --l1-n-max ({args.l1_n_max})")
+
+    adapter = ADAPTERS[args.dataset]
+    splits = args.splits or adapter["splits"]
+
+    out_dir = Path(args.out_dir).resolve()
+    single_dir = out_dir / "single"
+    quiz_dir = out_dir / "quiz"
+    single_dir.mkdir(parents=True, exist_ok=True)
+    build_quiz_flag = not args.no_quiz and not args.l1_augment
+    if build_quiz_flag:
+        quiz_dir.mkdir(parents=True, exist_ok=True)
+        if not QUIZ_BUILDER.is_file():
+            sys.exit(f"ERROR: matched-quiz builder not at {QUIZ_BUILDER}")
+    if args.l1_augment and not args.no_quiz:
+        print("==> --l1-augment is set: skipping quiz build (L1 is single-only)", flush=True)
+
+    summary: dict = {
+        "dataset": args.dataset,
+        "l1_augment": args.l1_augment,
+        "l1_n_min": args.l1_n_min if args.l1_augment else None,
+        "l1_n_max": args.l1_n_max if args.l1_augment else None,
+        "l1_seed":  args.l1_seed if args.l1_augment else None,
+        "splits": {},
+    }
+    for split in splits:
+        print(f"\n=== {args.dataset}/{split} ===")
+        single_pq = single_dir / f"{split}.parquet"
+        n_single = build_single(
+            args.dataset, split, single_pq,
+            l1_augment=args.l1_augment,
+            l1_n_min=args.l1_n_min,
+            l1_n_max=args.l1_n_max,
+            l1_seed=args.l1_seed,
+        )
+        summary["splits"][split] = {"single": n_single}
+        if build_quiz_flag:
+            quiz_pq = quiz_dir / f"{split}.parquet"
+            print(f"==> building quiz: {quiz_pq}", flush=True)
+            n_quiz = build_quiz(single_pq, quiz_pq)
+            summary["splits"][split]["quiz"] = n_quiz
+
+        if args.l1_augment and split == "test":
+            budgets = args.l1_eval_budgets or default_budget_sweep(args.l1_n_min, args.l1_n_max)
+            print(f"==> building fixed-budget eval sweep for split={split}: budgets={budgets}",
+                  flush=True)
+            budget_counts = build_single_fixed_budgets(args.dataset, split, single_dir, budgets)
+            summary["splits"][split]["l1_eval_budgets"] = budget_counts
+
+    print("\n==> summary:")
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

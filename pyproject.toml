@@ -1,0 +1,62 @@
+[project]
+name = "dynamic-reasoning"
+version = "0.1.0"
+description = "GRPO training under reasoning-budget constraints (single Q/A vs 5-question quiz) on GSM8K"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+authors = [
+    { name = "Devesh Maheshwari", email = "dmaheshwar22@cs.wisc.edu" },
+]
+
+# Minimal "laptop" deps — enough to run the dataset builders and tests on a Mac.
+# The full training stack (vllm/torch/verl) is provided by the verl docker
+# image on CHTC, so we don't list it here.
+dependencies = [
+    "datasets>=3.0",
+    "pandas>=2.0",
+    "pyarrow>=14.0",
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.7",
+    "pytest>=8.3",
+]
+# GPU/training stack — installed inside the verl container at job-start
+# time via `pip install -e ".[gpu]"`. vLLM/torch already pre-installed in
+# the verlai/verl image; we add transformers/trl/accelerate/wandb/peft for
+# completeness in case any custom path needs them.
+gpu = [
+    "transformers>=4.46",
+    "accelerate>=1.0",
+    "peft>=0.13",
+    "trl>=0.12",
+    "wandb>=0.18",
+    "math-verify>=0.5",
+]
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+src = ["src", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "N", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/*" = ["E402"]
+
+[tool.pyright]
+include = ["src", "scripts"]
+extraPaths = ["scripts/analysis"]
+
