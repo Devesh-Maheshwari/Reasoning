@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Generic dataset builder. Supports GSM8K, math12k, MATH-500, SVAMP.
 
-Output schema is identical to what
-`codebase/Single-Question Pipeline/preprocess_gsm8k_base_model.py`
-produces (so every downstream tool — matched-quiz builder, train
-scripts, reward fns, eval scripts — works unchanged):
+Builds both single-format and matched-quiz parquets with a UNIFIED prompt:
+the instruction block is identical for single and quiz; quiz simply lists
+N "Question i:" blocks instead of one. This keeps the train (single) and
+eval (quiz) prompt distributions aligned so single-trained models don't
+see novel phrasing at quiz eval time.
+
+Output schema (consumed by train scripts, reward fns, eval scripts):
 
     {data_source, prompt, ability, reward_model, extra_info}
 
@@ -30,7 +33,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import random
 import re
@@ -41,10 +43,33 @@ from typing import Optional
 import datasets
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-QUIZ_BUILDER = REPO_ROOT / "codebase" / "Quiz Format Pipeline" / "create_matched_quiz_dataset_fixed.py"
 
-INSTRUCTION = r"Please reason step by step, and put your final answer within \boxed{} ."
+# Unified instruction block — IDENTICAL for single and quiz variants (quiz
+# just lists more "Question i:" blocks). One user message, no system role.
+# The explicit no-code clause targets the observed failure mode where
+# math-tuned base models drift into Python/SymPy mid-quiz; the label+box
+# clause matches the anchored per-question scoring in
+# src/dynamic_reasoning/rewards/quiz.py (_question_anchor_offsets).
+INSTRUCTION = (
+    "Please solve each question step by step using mathematical reasoning "
+    "and equations; LaTeX notation is allowed.\n"
+    "Do not write or rely on Python, SymPy, code, or pseudocode.\n"
+    "Answer every question without exception, in order, label each response "
+    "with its question number, and put each final answer within \\boxed{}."
+)
 QUIZ_SIZE = 5
+
+
+def build_prompt_content(questions: list[str], *, extra_instruction: str = "") -> str:
+    """Assemble the unified prompt: instruction block, blank line, then one
+    "Question i:" block per question. Same layout for single (N=1) and quiz.
+
+    extra_instruction (e.g. the L1 "Think for N tokens." line) is appended
+    as an additional line inside the instruction block.
+    """
+    header = INSTRUCTION + (f"\n{extra_instruction}" if extra_instruction else "")
+    blocks = [f"Question {i}:\n{q.strip()}" for i, q in enumerate(questions, 1)]
+    return header + "\n\n" + "\n\n".join(blocks)
 
 # L1 prompt augmentation suffix. Matches the L1 paper's "Think for N tokens."
 # convention; n_gold is interpolated per-row at build time and also stored in
@@ -204,17 +229,18 @@ def build_single(
             skipped += 1
             continue
 
-        prompt_content = f"{question} {INSTRUCTION}"
         extra_info = {
             "split": split,
             "index": idx,
             "answer": raw_answer,
             "question": question,
         }
+        extra_instruction = ""
         if l1_augment:
             n_gold = rng.randint(l1_n_min, l1_n_max)
-            prompt_content = f"{prompt_content} {L1_PROMPT_TEMPLATE.format(n_gold=n_gold)}"
+            extra_instruction = L1_PROMPT_TEMPLATE.format(n_gold=n_gold)
             extra_info["n_gold"] = n_gold
+        prompt_content = build_prompt_content([question], extra_instruction=extra_instruction)
 
         rows.append({
             "data_source": adapter["data_source"],
@@ -315,8 +341,9 @@ def build_single_fixed_budgets(
     for budget in budgets:
         rows = []
         for idx, question, ground_truth, raw_answer in examples:
-            prompt_content = (
-                f"{question} {INSTRUCTION} {L1_PROMPT_TEMPLATE.format(n_gold=budget)}"
+            prompt_content = build_prompt_content(
+                [question],
+                extra_instruction=L1_PROMPT_TEMPLATE.format(n_gold=budget),
             )
             rows.append({
                 "data_source": adapter["data_source"],
@@ -339,32 +366,87 @@ def build_single_fixed_budgets(
     return counts
 
 
+def _sanitize_text(text) -> str:
+    """Normalize curly quotes to ASCII (carried over from the legacy quiz builder)."""
+    if text is None:
+        return ""
+    text = str(text)
+    for smart, plain in (("‘", "'"), ("’", "'"), ("“", '"'), ("”", '"')):
+        text = text.replace(smart, plain)
+    return text.strip()
+
+
 def build_quiz(input_parquet: Path, output_parquet: Path) -> int:
-    """Wrap the existing matched-quiz builder + the JSON ground_truth patch.
+    """Build matched-quiz parquet from a single-format parquet.
 
-    The same logic as in chtc/prepare_data.sh is used, just reusable.
+    Groups consecutive single rows into quizzes of QUIZ_SIZE and emits the
+    same unified prompt as build_single, just with N question blocks. Clean
+    question text is read from extra_info["question"] (written by
+    build_single), so this never parses/strips the prompt string itself.
+    Incomplete trailing groups are dropped.
     """
-    spec = importlib.util.spec_from_file_location("quiz_builder", str(QUIZ_BUILDER))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    mod.create_matched_quiz_dataset(
-        input_path=str(input_parquet),
-        output_path=str(output_parquet),
-        questions_per_quiz=QUIZ_SIZE,
-        include_remainder=False,
-    )
-
-    # Post-process: add reward_model.ground_truth (JSON-encoded list) for verl
-    # main_ppo compatibility — the existing builder only writes the plural
-    # ground_truths field.
     import pandas as pd
-    df = pd.read_parquet(output_parquet)
-    df["reward_model"] = df["reward_model"].apply(
-        lambda rm: {**dict(rm), "ground_truth": json.dumps(list(dict(rm)["ground_truths"]))}
-    )
-    df.to_parquet(output_parquet, index=False)
-    print(f"    wrote {len(df)} quizzes -> {output_parquet}", flush=True)
-    return len(df)
+
+    df = pd.read_parquet(input_parquet)
+    num_quizzes = len(df) // QUIZ_SIZE
+
+    quizzes = []
+    for quiz_idx in range(num_quizzes):
+        rows = [df.iloc[quiz_idx * QUIZ_SIZE + j] for j in range(QUIZ_SIZE)]
+        original_indices = list(range(quiz_idx * QUIZ_SIZE, (quiz_idx + 1) * QUIZ_SIZE))
+
+        questions = [_sanitize_text(dict(r["extra_info"])["question"]) for r in rows]
+        answers = [dict(r["extra_info"]).get("answer", "") for r in rows]
+        ground_truths = [dict(r["reward_model"]).get("ground_truth", "") for r in rows]
+
+        # Derive data_source from the source rows; suffixing with
+        # "_quiz_matched" keeps quiz metrics separate from single-run metrics
+        # in verl's val-core/<data_source>/... naming.
+        sources = {str(r["data_source"]) for r in rows if r.get("data_source")}
+        data_source = (
+            f"{sources.pop()}_quiz_matched" if len(sources) == 1
+            else "openai/gsm8k_quiz_matched"
+        )
+
+        quizzes.append({
+            "data_source": data_source,
+            "prompt": [{"role": "user", "content": build_prompt_content(questions)}],
+            "ability": "math",
+            "reward_model": {
+                "style": "rule",
+                "ground_truths": ground_truths,
+                # JSON-encoded list for verl main_ppo compatibility.
+                "ground_truth": json.dumps(ground_truths),
+            },
+            "extra_info": {
+                "answers": answers,
+                "ground_truths": ground_truths,
+                "num_questions": QUIZ_SIZE,
+                "original_indices": original_indices,
+                "quiz_index": quiz_idx,
+                "questions": questions,
+            },
+        })
+
+    output_parquet.parent.mkdir(parents=True, exist_ok=True)
+    quiz_df = pd.DataFrame(quizzes)
+    quiz_df.to_parquet(str(output_parquet), index=False)
+
+    mapping = {
+        "total_original_questions": len(df),
+        "total_quizzes": len(quiz_df),
+        "questions_per_quiz": QUIZ_SIZE,
+        "questions_not_included": len(df) % QUIZ_SIZE,
+        "quiz_to_original_indices": {
+            f"quiz_{i}": quizzes[i]["extra_info"]["original_indices"]
+            for i in range(len(quizzes))
+        },
+    }
+    with open(output_parquet.parent / "question_mapping.json", "w") as f:
+        json.dump(mapping, f, indent=2)
+
+    print(f"    wrote {len(quiz_df)} quizzes -> {output_parquet}", flush=True)
+    return len(quiz_df)
 
 
 def main() -> int:
@@ -415,8 +497,6 @@ def main() -> int:
     build_quiz_flag = not args.no_quiz and not args.l1_augment
     if build_quiz_flag:
         quiz_dir.mkdir(parents=True, exist_ok=True)
-        if not QUIZ_BUILDER.is_file():
-            sys.exit(f"ERROR: matched-quiz builder not at {QUIZ_BUILDER}")
     if args.l1_augment and not args.no_quiz:
         print("==> --l1-augment is set: skipping quiz build (L1 is single-only)", flush=True)
 

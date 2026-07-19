@@ -13,15 +13,16 @@ codebase/Utilities
 
 # datasets
 
-docs
+docs/
 
-evaluation_rollouts
+evaluation_rollouts/
+datasets/
 
 streaming_rl
-
-ruvvector.db
+ruvector.db
 
 testing.ipynb
+testing_local.ipynb
 commands.txt
 
 submit_eval_batch.sh
