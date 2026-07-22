@@ -37,10 +37,14 @@ Per question:
 
 Segment scoring ladder (ordered; first rung to credit wins):
   a. math_verify(last \\boxed slice) — the model's final committed answer
-  b. numeric compare on last \\boxed inner — ONLY when the ground truth is
-     itself a plain number. Against a LaTeX GT like \\frac{14}{2} the
-     extractor returns its last literal ("2"), so an ungated numeric rung
-     credited \\boxed{2} for a GT worth 7 (confirmed on math12k).
+  b. numeric compare — ONLY when BOTH sides are plain numbers: the ground
+     truth is a plain number AND the WHOLE last \\boxed inner parses as one.
+     Both guards are load-bearing. GT side: against a LaTeX GT like
+     \\frac{14}{2} the extractor returns its last literal ("2"), so crediting
+     \\boxed{2} for a GT worth 7 (confirmed on math12k). Box side: a
+     first-integer-in-box parse read \\boxed{\\frac{14}{3}} as "14" and
+     false-matched a plain GT of 14 — so the box must be a bare number, not
+     merely contain one.
   c. math_verify(raw segment) — ONLY when the segment contains no box at
      all: an unboxed-but-correct answer is credited; a committed (boxed)
      wrong answer is never rescued by stray text elsewhere in the segment.
@@ -173,6 +177,29 @@ def _gt_is_plain_number(gt_raw: str) -> bool:
     return NUM_RE.fullmatch(gt_raw.strip()) is not None
 
 
+# Unit markers that carry no numeric value in MATH-style answers: the dataset
+# stores a bare GT ("10" for a "by what percent" answer, "45" for degrees, $100
+# for currency) while the model writes the unit ("10\\%", "45^\\circ", "\\$100").
+# Stripping them before the whole-box numeric test mirrors the normalization the
+# MATH / Minerva / Qwen-Math eval harnesses apply, so a units-only mismatch is
+# not scored wrong — WITHOUT the old "first integer anywhere in the box" grab
+# that mis-credited \\boxed{\\frac{14}{3}} against a plain GT of 14.
+_LEAD_UNIT_RE = re.compile(r"^\\?\$")
+_TRAIL_UNIT_RE = re.compile(r"(?:\\%|%|\^?\{?\\circ\}?|\\degrees?|\\,|\\!|\\?\$|\s)+$")
+
+
+def box_as_plain_number(inner: str | None) -> str | None:
+    """The box's numeric value iff the WHOLE box is a plain number once
+    currency/percent/degree unit markers and separators are stripped; None for
+    fractions, tuples, matrices, equations, or any expression that is not a
+    bare number."""
+    if not inner:
+        return None
+    s = _LEAD_UNIT_RE.sub("", inner.strip()).strip()
+    s = _TRAIL_UNIT_RE.sub("", s).strip()
+    return s.replace(",", "") if NUM_RE.fullmatch(s) else None
+
+
 # ---------- segment scoring ----------
 
 def _mv(text: str | None, ground_truth: str) -> float | None:
@@ -221,15 +248,19 @@ def score_segment(segment: str, gt_raw: str, *,
     # The numeric value the simple_numeric rung needs stays separate as
     # `pred_num`, so this reporting fix leaves scoring byte-for-byte unchanged.
     pred = inner.strip() if inner else None
-    nums = NUM_RE.findall(inner) if inner else []
-    pred_num = nums[0].replace(",", "") if nums else pred
+    # Numeric fallback uses the box value ONLY when the WHOLE box is a plain
+    # number (units normalized). The old `nums[0]` took the first integer
+    # *anywhere* in the box, so \boxed{\frac{14}{3}} yielded "14" and
+    # false-matched a plain GT of 14; box_as_plain_number returns None there.
+    pred_num = box_as_plain_number(inner)
 
     if (_mv(last_boxed_slice(segment), gt_raw) or 0.0) > 0.5:
         return 1.0, pred, "mv_last_boxed"
 
-    # Numeric compare is only sound against a plain-number GT; against a
-    # LaTeX GT it would "match" the GT's last literal digit (see docstring b).
-    if _gt_is_plain_number(gt_raw) \
+    # Numeric compare only when BOTH sides are plain numbers (see docstring b):
+    # a plain-number GT AND a box that is a bare number, not one that merely
+    # contains a digit (\frac, tuples, matrices are excluded by pred_num=None).
+    if pred_num is not None and _gt_is_plain_number(gt_raw) \
             and _numeric_match(pred_num, extract_gt_number(gt_raw)) > 0.5:
         return 1.0, pred, "simple_numeric"
 
