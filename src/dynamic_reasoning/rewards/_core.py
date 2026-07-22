@@ -214,8 +214,15 @@ def score_segment(segment: str, gt_raw: str, *,
         return 0.0, None, "none"
 
     inner = last_boxed_inner(segment)
+    # Reported prediction is the RAW box content (e.g. "\frac{14}{3}"), not the
+    # first integer inside it. The old `nums[0]` mangled every non-integer
+    # answer in the CSV/debug output: "\frac{14}{3}" -> "14",
+    # "(3, \frac{\pi}{2})" -> "3", "\begin{pmatrix}-2\\-14\end{pmatrix}" -> "-2".
+    # The numeric value the simple_numeric rung needs stays separate as
+    # `pred_num`, so this reporting fix leaves scoring byte-for-byte unchanged.
+    pred = inner.strip() if inner else None
     nums = NUM_RE.findall(inner) if inner else []
-    pred = nums[0].replace(",", "") if nums else (inner.strip() if inner else None)
+    pred_num = nums[0].replace(",", "") if nums else pred
 
     if (_mv(last_boxed_slice(segment), gt_raw) or 0.0) > 0.5:
         return 1.0, pred, "mv_last_boxed"
@@ -223,7 +230,7 @@ def score_segment(segment: str, gt_raw: str, *,
     # Numeric compare is only sound against a plain-number GT; against a
     # LaTeX GT it would "match" the GT's last literal digit (see docstring b).
     if _gt_is_plain_number(gt_raw) \
-            and _numeric_match(pred, extract_gt_number(gt_raw)) > 0.5:
+            and _numeric_match(pred_num, extract_gt_number(gt_raw)) > 0.5:
         return 1.0, pred, "simple_numeric"
 
     # Raw-text rescue only when the model committed NO boxed answer: an
