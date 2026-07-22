@@ -29,9 +29,35 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from statistics import mean, median, stdev
+
+# A model trained on the QUIZ format, evaluated on a SINGLE question, tends to
+# answer the asked question and then HALLUCINATE "Question 2:", "Question 3:" …
+# inventing and solving new problems until the token cap. Left whole, that
+# inflates the length metric AND buries the real answer under a later box that
+# whole-response (last-box) scoring then grades — so a correct answer reads as
+# wrong. For the single variant we cut the response at the first such
+# hallucinated "Question N" (N>=2) marker before measuring length and scoring,
+# so both reflect only the answer to the question that was actually asked.
+# This is a no-op for the base model and single-trained models (they never emit
+# a "Question 2+" marker — verified 0/500 on both), so their metrics are
+# unchanged; only the quiz-trained model on single is affected.
+_HALLUC_Q_RE = re.compile(r"\bQuestion\s*(\d+)\b")
+
+
+def _truncate_at_hallucinated_question(response: str) -> str:
+    """Return the response up to (not including) the first "Question N" marker
+    with N>=2; the full response if there is none."""
+    for m in _HALLUC_Q_RE.finditer(response):
+        try:
+            if int(m.group(1)) >= 2:
+                return response[:m.start()]
+        except ValueError:
+            continue
+    return response
 
 
 def _to_text(x) -> str:
@@ -127,6 +153,12 @@ def main() -> int:
 
     for idx, row in df.iterrows():
         response = _to_text(row["responses"])
+        # Single variant: strip any hallucinated "Question 2+" tail so length
+        # and scoring reflect only the answer to the asked question (no-op for
+        # models that don't hallucinate extra questions). Quiz variant keeps
+        # the whole response — its N questions are expected.
+        if args.variant == "single":
+            response = _truncate_at_hallucinated_question(response)
         char_len = len(response)
         tok_len = len(tok.encode(response, add_special_tokens=False)) if tok else None
         char_lens.append(char_len)
