@@ -83,6 +83,9 @@ SKIP_BASE="${SKIP_BASE:-0}"
 # test.parquet — the L1 paper's accuracy-vs-budget protocol. Empty => single
 # random-N run per l1 checkpoint (in-distribution average over budgets).
 EVAL_BUDGETS="${EVAL_BUDGETS:-}"
+RESP_LEN="${RESP_LEN:-}"
+RESP_SUFFIX=""
+[ -n "${RESP_LEN}" ] && RESP_SUFFIX="-r${RESP_LEN}"
 CKPT_DIR="/staging/${CHTC_USER}/checkpoints"
 
 base_model_for() {
@@ -116,7 +119,9 @@ submit_eval() {
     fi
     local cmd="./submit_eval.sh ${run} ${fmt} ${model} ${eval_ds}"
     if [ -n "${budget}" ]; then
-        cmd="${cmd} '' ${budget}"    # 5th arg (resp_len) stays default
+        cmd="${cmd} ${RESP_LEN:-''} ${budget}"
+    elif [ -n "${RESP_LEN}" ]; then
+        cmd="${cmd} ${RESP_LEN}"
     fi
     if [ "${DRY_RUN}" = "1" ]; then
         echo "[DRY] ${cmd}"
@@ -136,6 +141,7 @@ echo "  trained on:    ${TRAIN_DATASET}"
 echo "  eval datasets: ${EVAL_DATASETS}"
 echo "  eval formats:  ${EVAL_FORMATS}"
 echo "  l1 budgets:    ${EVAL_BUDGETS:-<random-N test.parquet>}"
+echo "  resp_len:      ${RESP_LEN:-<eval.sh default>}"
 echo "  $(date)"
 echo "============================================================"
 
@@ -155,7 +161,7 @@ for FAMILY in ${FAMILIES}; do
                             "${fmt}" "${BASE_MODEL}" "${eval_ds}" "${budget}"
                     done
                 else
-                    submit_eval "eval-${FAMILY}-base-${eval_ds}-${fmt}" "${fmt}" "${BASE_MODEL}" "${eval_ds}"
+                    submit_eval "eval-${FAMILY}-base-${eval_ds}-${fmt}${RESP_SUFFIX}" "${fmt}" "${BASE_MODEL}" "${eval_ds}"
                 fi
             done
         done
@@ -198,7 +204,7 @@ for FAMILY in ${FAMILIES}; do
                                     "${fmt}" "${tarball}" "${eff_ds}" "${budget}"
                             done
                         else
-                            submit_eval "eval-${FAMILY}-${ALGO}-${tag}-s${seed}-${eff_ds}-${fmt}" "${fmt}" "${tarball}" "${eff_ds}"
+                            submit_eval "eval-${FAMILY}-${ALGO}-${tag}-s${seed}-${eff_ds}-${fmt}${RESP_SUFFIX}" "${fmt}" "${tarball}" "${eff_ds}"
                         fi
                     done
                 done
