@@ -438,7 +438,8 @@ def test_missing_middle_anchor() -> None:
 
 def test_rescue_restricted_to_boxless() -> None:
     """mv_raw_rescue must not fire when the model committed a (wrong) boxed
-    answer, even if the correct value appears in the reasoning text."""
+    answer, even if the correct value appears in the reasoning text. This holds
+    in both modes (rescue only applies to box-less segments)."""
     from dynamic_reasoning.rewards.single import compute_score
 
     s = compute_score("openai/gsm8k",
@@ -447,10 +448,15 @@ def test_rescue_restricted_to_boxless() -> None:
     _print(f"  rescue  wrong box + correct raw text -> {s:.3f}")
     assert s < 0.5, f"rescue credited a committed wrong answer: {s}"
 
+    # Box-less rescue is an EVAL-only leniency now (Phase 1): the training
+    # entry point single.compute_score disables it, so it is exercised via the
+    # eval path (score_questions with allow_raw_rescue=True). See
+    # test_training_requires_box for the training-mode assertion.
     if _mv_ok():
-        s = compute_score("openai/gsm8k", "The answer is 18.", "18", {})
-        _print(f"  rescue  box-less correct text -> {s:.3f}")
-        assert s > 0.5, f"box-less rescue regressed: {s}"
+        from dynamic_reasoning.rewards._core import score_questions
+        rs = score_questions("The answer is 18.", ["18"], allow_raw_rescue=True)
+        _print(f"  rescue  box-less correct text (eval path) -> {rs[0].score:.3f}")
+        assert rs[0].score > 0.5, f"box-less eval rescue regressed: {rs[0].score}"
     else:
         _print("  rescue  box-less rescue check SKIPPED (math_verify unavailable)")
 
@@ -476,6 +482,135 @@ def test_builder_scorer_anchor_compat() -> None:
     _print("  compat  builder labels <-> scorer anchors OK (n=1, n=5)")
 
 
+# ---------------------------------------------------------------------------
+# Regression tests for the July 2026 quiz-eval bug hunt. Each locks in one of
+# the five fixes; all are hermetic (no math_verify needed) except the eval-side
+# rescue check, which is gated behind _mv_ok().
+# ---------------------------------------------------------------------------
+
+def test_training_requires_box() -> None:
+    """Phase 1 — the training reward requires a BOXED answer (allow_raw_rescue
+    off in single.compute_score). A correct answer stated only in prose scores
+    0 for training; the eval path still credits it. Boxed-correct scores 1."""
+    from dynamic_reasoning.rewards.single import compute_score
+    from dynamic_reasoning.rewards._core import score_questions
+
+    # Boxed + correct -> credited (plain-number rung, math_verify-independent).
+    s_boxed = compute_score("openai/gsm8k", "9*2 = \\boxed{18}", "18", {})
+    _print(f"  trainbox boxed-correct (training) -> {s_boxed:.3f}")
+    assert s_boxed > 0.5, f"training reward dropped a boxed-correct answer: {s_boxed}"
+
+    # Box-less correct -> training gives 0 (format required), regardless of mv:
+    # with no box the rescue rung is the only way to credit, and it is disabled.
+    s_train = compute_score("openai/gsm8k", "The answer is clearly 18.", "18", {})
+    _print(f"  trainbox box-less correct (training) -> {s_train:.3f}")
+    assert s_train < 0.5, (
+        f"training reward credited an UNBOXED answer: {s_train} "
+        "(allow_raw_rescue must be False in single.compute_score)"
+    )
+
+    # Same input on the eval path keeps rescue on and credits it (needs mv).
+    if _mv_ok():
+        rs = score_questions("The answer is clearly 18.", ["18"],
+                             allow_raw_rescue=True)
+        _print(f"  trainbox box-less correct (eval) -> {rs[0].score:.3f}")
+        assert rs[0].score > 0.5, f"eval path lost box-less rescue: {rs[0].score}"
+    else:
+        _print("  trainbox eval-side rescue check SKIPPED (math_verify unavailable)")
+
+
+def test_pred_reports_raw_box() -> None:
+    """Phase 2 — the reported prediction is the RAW box content, not the first
+    integer inside it (which mangled fractions/tuples/vectors in the CSV)."""
+    from dynamic_reasoning.rewards._core import score_segment
+
+    for box in [r"\frac{14}{3}", r"(3, \frac{\pi}{2})",
+                r"\begin{pmatrix}-2\\-14\end{pmatrix}"]:
+        _, pred, _ = score_segment(f"ans \\boxed{{{box}}}", "unused-gt", tag="test")
+        _print(f"  predraw box={box!r} -> pred={pred!r}")
+        assert pred == box, f"pred should be the raw box {box!r}, got {pred!r}"
+
+
+def test_numeric_fallback_whole_box() -> None:
+    """Phase 3 — the numeric fallback fires only when the WHOLE box is a plain
+    number (units normalized), never on a fraction/tuple that merely contains a
+    digit. Kills the \\boxed{\\frac{14}{3}}-vs-14 false positive while keeping
+    the \\boxed{10\\%}-vs-10 units-convention rescue."""
+    from dynamic_reasoning.rewards._core import box_as_plain_number, score_segment
+
+    assert box_as_plain_number(r"10\%") == "10"
+    assert box_as_plain_number(r"45^\circ") == "45"
+    assert box_as_plain_number("1,000") == "1000"
+    assert box_as_plain_number("-125") == "-125"
+    assert box_as_plain_number(r"\frac{14}{3}") is None
+    assert box_as_plain_number(r"(3, \frac{\pi}{2})") is None
+    _print("  numwhole box_as_plain_number cases OK")
+
+    # False positive killed (math_verify-independent: mv rejects 14/3 != 14,
+    # and the strict numeric rung refuses the fraction).
+    s_fp, _, _ = score_segment(r"ans \boxed{\frac{14}{3}}", "14", tag="test")
+    _print(f"  numwhole \\frac{{14}}{{3}} vs 14 -> {s_fp:.3f}")
+    assert s_fp < 0.5, f"strict numeric false positive: {s_fp}"
+
+    # Units-convention rescue kept: \boxed{10\%} for a "by what percent" GT 10.
+    s_ok, _, _ = score_segment(r"decreases by \boxed{10\%}", "10", tag="test")
+    _print(f"  numwhole \\boxed{{10\\%}} vs 10 -> {s_ok:.3f}")
+    assert s_ok > 0.5, f"units-convention rescue lost: {s_ok}"
+
+
+def test_anchor_ignores_latex_operators() -> None:
+    """Phase 4 — the anchor regex must not read the 'q 1' inside \\neq 1 /
+    \\leq 1 / \\geq 1 as a 'Question 1' label; real labels still anchor."""
+    from dynamic_reasoning.rewards._core import find_anchors_partial, score_questions
+
+    for op in [r"\neq", r"\leq", r"\geq"]:
+        resp = f"since z {op} 1, the answer is \\boxed{{5}}"
+        assert find_anchors_partial(resp, 1) == [None], f"false anchor on {op} 1"
+    _print("  anchorop \\neq/\\leq/\\geq 1 no longer false-anchor")
+
+    for lbl in ["Question 1:", "Q1:", "Q. 1", "Q 1"]:
+        resp = f"{lbl} 9*2 = \\boxed{{18}}"
+        anchors = find_anchors_partial(resp, 1)
+        assert anchors[0] is not None, f"real label {lbl!r} not anchored: {anchors}"
+    _print("  anchorop real labels (Question 1, Q1, Q. 1, Q 1) still anchor")
+
+    # A \\neq-containing single response scores via whole_response, not
+    # anchored, and still credits the boxed answer.
+    rs = score_questions(r"since z \neq 1 we get \boxed{5}", ["5"], tag="test")
+    _print(f"  anchorop \\neq response -> {rs[0].strategy} {rs[0].score:.3f}")
+    assert rs[0].strategy.startswith("whole_response"), rs[0].strategy
+    assert rs[0].score > 0.5
+
+
+def test_truncate_hallucinated_questions() -> None:
+    """Phase 5 — the single-eval truncator cuts at the first hallucinated
+    'Question N' (N>=2) marker so scoring/length see only the asked question;
+    a no-op when there is no such marker, and a leading 'Question 1' is kept."""
+    import importlib
+    sys.path.insert(0, str(REPO / "scripts"))
+    cem = importlib.import_module("compute_eval_metrics")
+    from dynamic_reasoning.rewards._core import last_boxed_inner
+
+    # Q1 answered, then hallucinated Q2/Q3: keep only up to Q1's box.
+    resp = ("The answer is \\boxed{8000}.\n"
+            "Question 2: something \\boxed{42}.\n"
+            "Question 3: more \\boxed{7}.\n")
+    cut = cem._truncate_at_hallucinated_question(resp)
+    _print(f"  trunc   cut last box -> {last_boxed_inner(cut)!r}")
+    assert "Question 2" not in cut and "Question 3" not in cut
+    assert last_boxed_inner(cut) == "8000", last_boxed_inner(cut)
+
+    # No hallucinated marker -> unchanged.
+    plain = "Just one answer: \\boxed{5}."
+    assert cem._truncate_at_hallucinated_question(plain) == plain
+
+    # Leading 'Question 1' label kept (only N>=2 triggers the cut).
+    labeled = "Question 1: \\boxed{5}\nQuestion 2: \\boxed{9}"
+    cut2 = cem._truncate_at_hallucinated_question(labeled)
+    assert "Question 2" not in cut2 and last_boxed_inner(cut2) == "5"
+    _print("  trunc   no-op without marker; keeps Question 1")
+
+
 def main() -> int:
     _print("==> testing reward functions")
     diagnose_math_verify()
@@ -488,6 +623,12 @@ def main() -> int:
         test_missing_middle_anchor()
         test_rescue_restricted_to_boxless()
         test_builder_scorer_anchor_compat()
+        # July 2026 quiz-eval bug-hunt regressions (Phases 1-5).
+        test_training_requires_box()
+        test_pred_reports_raw_box()
+        test_numeric_fallback_whole_box()
+        test_anchor_ignores_latex_operators()
+        test_truncate_hallucinated_questions()
         test_thread_safety()
         test_pathological_guard()
     except AssertionError as e:
