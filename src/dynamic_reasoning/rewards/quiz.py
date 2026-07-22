@@ -58,8 +58,12 @@ def compute_score(
             _log(f"[rewards/quiz.py] call#{_call_count}  early-zero (no ground_truths)")
         return 0.0
 
+    # Training reward: credit requires a BOXED answer (correctness AND format).
+    # allow_raw_rescue=False disables the unboxed raw-text rescue rung; eval
+    # (compute_eval_metrics.py) keeps it on to score correctness alone.
     qscores = _core.score_questions(
-        solution_str or "", [str(g) for g in gts], tag="quiz")
+        solution_str or "", [str(g) for g in gts], tag="quiz",
+        allow_raw_rescue=False)
     score = float(sum(1 for q in qscores if q.score > 0.5))
 
     if verbose:

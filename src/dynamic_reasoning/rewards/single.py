@@ -53,7 +53,11 @@ def compute_score(
             _log(f"[rewards/single.py] call#{_call_count}  early-zero (empty input) -> 0.0")
         return 0.0
 
-    q = _core.score_questions(solution_str, [str(ground_truth)], tag="single")[0]
+    # Training reward: credit requires a BOXED answer (correctness AND format).
+    # allow_raw_rescue=False disables the unboxed raw-text rescue rung; eval
+    # (compute_eval_metrics.py) keeps it on to score correctness alone.
+    q = _core.score_questions(solution_str, [str(ground_truth)], tag="single",
+                              allow_raw_rescue=False)[0]
 
     if verbose:
         tail = solution_str[-200:].replace("\n", "\\n")

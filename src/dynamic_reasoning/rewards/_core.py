@@ -194,7 +194,8 @@ def _numeric_match(pred: str | None, gt_num: str) -> float:
 
 
 def score_segment(segment: str, gt_raw: str, *,
-                  tag: str = "reward") -> tuple[float, str | None, str]:
+                  tag: str = "reward",
+                  allow_raw_rescue: bool = True) -> tuple[float, str | None, str]:
     """Multi-strategy score of one question's text segment.
 
     Returns (score, predicted_str, deciding_strategy) where deciding_strategy
@@ -202,6 +203,12 @@ def score_segment(segment: str, gt_raw: str, *,
       "mv_last_boxed" | "simple_numeric" | "mv_raw_rescue" | "none"
     (mv_raw_rescue = credited WITHOUT a boxed answer, box-less segments only —
     instrumented so its false-credit rate is measurable.)
+
+    allow_raw_rescue: when False, the box-less raw-text rescue rung is skipped,
+    so an answer is credited ONLY if it is boxed. Training rewards pass False
+    (a correct answer must ALSO use the required \\boxed{} format); eval keeps
+    the default True so correctness alone is scored (fair to the base model,
+    which was never trained on the format).
     """
     if not segment or not gt_raw:
         return 0.0, None, "none"
@@ -221,7 +228,8 @@ def score_segment(segment: str, gt_raw: str, *,
 
     # Raw-text rescue only when the model committed NO boxed answer: an
     # unboxed-but-correct answer is credited; a wrong boxed answer is final.
-    if inner is None and (_mv(segment, gt_raw) or 0.0) > 0.5:
+    # Disabled in strict (training) mode: there, credit requires a boxed answer.
+    if allow_raw_rescue and inner is None and (_mv(segment, gt_raw) or 0.0) > 0.5:
         _record("mv_raw_rescue", tag, "credited without a boxed answer", segment)
         return 1.0, pred, "mv_raw_rescue"
     return 0.0, pred, "none"
@@ -263,8 +271,13 @@ def score_questions(
     ground_truths: list[str],
     *,
     tag: str = "reward",
+    allow_raw_rescue: bool = True,
 ) -> list[QuestionScore]:
-    """Score a response against N ground truths. Single format is N=1."""
+    """Score a response against N ground truths. Single format is N=1.
+
+    allow_raw_rescue is forwarded to every segment score: training rewards pass
+    False (credit requires a boxed answer), eval keeps the default True.
+    """
     response = response or ""
     nq = len(ground_truths)
     anchors = find_anchors_partial(response, nq)
@@ -275,7 +288,8 @@ def score_questions(
         boxes = all_boxed(response)
         if nq == 1:
             # Pre-unification single.py behavior: score the whole response.
-            s, pred, rung = score_segment(response, str(ground_truths[0]), tag=tag)
+            s, pred, rung = score_segment(response, str(ground_truths[0]),
+                                          tag=tag, allow_raw_rescue=allow_raw_rescue)
             _events["whole_response"] += 1
             results.append(QuestionScore(s, pred, f"whole_response:{rung}"))
         elif len(boxes) == nq:
@@ -284,7 +298,8 @@ def score_questions(
             _record("positional_rescue", tag, f"nq={nq} boxes={len(boxes)}", response)
             for i, gt in enumerate(ground_truths):
                 chunk = response[boxes[i][0]:boxes[i][1]]
-                s, pred, rung = score_segment(chunk, str(gt), tag=tag)
+                s, pred, rung = score_segment(chunk, str(gt), tag=tag,
+                                              allow_raw_rescue=allow_raw_rescue)
                 results.append(QuestionScore(s, pred, f"positional:{rung}"))
         else:
             _record("no_anchor_zero", tag, f"nq={nq} boxes={len(boxes)}", response)
@@ -311,7 +326,8 @@ def score_questions(
                 if is_last and len(covered) > 1:
                     _record("span_tail_multi", tag,
                             f"anchor=q{qi + 1} covered={len(covered)}", response)
-                s, pred, rung = score_segment(span, str(ground_truths[qi]), tag=tag)
+                s, pred, rung = score_segment(span, str(ground_truths[qi]), tag=tag,
+                                              allow_raw_rescue=allow_raw_rescue)
                 scored[qi] = QuestionScore(s, pred, f"anchored:{rung}")
                 continue
 
@@ -332,7 +348,8 @@ def score_questions(
                     chunk = span[prev_end:boxes[j][1]]
                     prev_end = boxes[j][1]
                     s, pred, rung = score_segment(chunk, str(ground_truths[cq]),
-                                                  tag=tag)
+                                                  tag=tag,
+                                                  allow_raw_rescue=allow_raw_rescue)
                     prefix = "anchored" if cq == qi else "positional"
                     scored[cq] = QuestionScore(s, pred, f"{prefix}:{rung}")
             else:
@@ -340,7 +357,8 @@ def score_questions(
                         f"anchor=q{qi + 1} covered={len(covered)} "
                         f"boxes={len(boxes)}", response)
                 head = span[:boxes[0][1]] if boxes else span
-                s, pred, rung = score_segment(head, str(ground_truths[qi]), tag=tag)
+                s, pred, rung = score_segment(head, str(ground_truths[qi]), tag=tag,
+                                              allow_raw_rescue=allow_raw_rescue)
                 scored[qi] = QuestionScore(s, pred, f"anchored:{rung}")
         results = [scored.get(qi, QuestionScore(0.0, None, "unanswered"))
                    for qi in range(nq)]
