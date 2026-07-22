@@ -68,7 +68,12 @@ from dataclasses import dataclass
 BOXED_PREFIX = "\\boxed{"
 NUM_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
 GSM8K_FINAL_RE = re.compile(r"####\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)")
-_ANCHOR_RE_TEMPLATE = r"(?:Question\s*{n}\b|Q\.?\s*{n}\b)"
+# Leading \b is load-bearing: without it, the case-insensitive Q-alternative
+# matched the "q 1" inside LaTeX operators (\neq 1, \leq 1, \geq 1), planting a
+# false "Question 1" anchor mid-solution. \b requires a word boundary before Q,
+# and in "\neq" the q is preceded by a letter (no boundary) so it no longer
+# matches, while real anchors ("Question 1", "Q1", "Q. 1", "Q 1") are preserved.
+_ANCHOR_RE_TEMPLATE = r"(?:\bQuestion\s*{n}\b|\bQ\.?\s*{n}\b)"
 
 _MAX_EXAMPLES = 20     # per event class, per process
 _SUMMARY_EVERY = 500   # calls between counter summaries
