@@ -8,6 +8,7 @@
 #   lp_alpha  0 = standard reward; >0 = length-penalized variant
 #   seed      verl data-loader / FSDP seed (default 42, matches verl default)
 #   l1_mode   off | exact | max — selects L1 reward formulation
+#   request_cpus/request_memory_gb  scaled by n_gpus (4 cpus / 150GB per GPU)
 #
 # Container: verlai/verl:vllm012.latest — has torch + vllm + transformers
 # preinstalled; we pip-install verl on top.
@@ -17,7 +18,7 @@ container_image = docker://verlai/verl:vllm012.latest
 
 executable   = train_grpo.sh
 initial_dir  = $(results_dir)
-arguments    = $(variant) $(dataset) $(run_name) $(model) $(lp_alpha) $(seed) $(l1_mode)
+arguments    = $(variant) $(dataset) $(run_name) $(model) $(lp_alpha) $(seed) $(l1_mode) $(n_gpus) $(gpu_mem_mb)
 
 log    = ../../$(log_dir)/job.log
 output = ../../$(log_dir)/job.out
@@ -38,20 +39,33 @@ transfer_input_files    = .env, train_grpo.sh, chtc_ckpt_tar_name.sh
 transfer_output_files   = checkpoint.tar.gz
 
 # Compute. Sized for Qwen2.5-Math-1.5B GRPO with FSDP CPU offload.
-request_cpus   = 4
-request_memory = 150GB
+# request_cpus/request_memory scale with n_gpus (submit_train_grpo.sh computes
+# 4 CPUs / 150GB per GPU, matching the real CPU:GPU ratio on CHTC's A100
+# nodes) — each additional GPU spins up its own Ray/FSDP/vLLM worker plus
+# reward-scoring pool, so a fixed 4-CPU/150GB request starves multi-GPU jobs.
+request_cpus   = $(request_cpus:4)
+request_memory = $(mem_gb:150)GB
 # 300 GB so a verl checkpoint save (sharded model + FSDP optim state +
 # Ray object spills + HF/pip caches) doesn't exceed scratch quota mid-run.
 # The previous 150 GB was too tight at peak (3 ckpts briefly co-exist
-# during save_freq pruning).
+# during save_freq pruning). Not scaled with n_gpus: checkpoint total size is
+# fixed by model+optimizer param count (just sharded into more files across
+# GPUs), and HF/pip caches are shared, not per-GPU.
 request_disk   = 120GB
 
 request_gpus = $(n_gpus)
 # GPU memory floor is parametric: submit_train_grpo.sh passes gpu_mem_mb.
 # Defaults to 40000 (40GB) when unset, so 1.5B runs schedule as before.
 # Larger models (Gemma-2, Llama-3.2-3B) pass 80000 to require an 80GB card.
+# MIG slices (e.g. gpu2011's "A100-SXM4-80GB MIG 3g.40gb") satisfy the
+# memory/capability floor but hand train_grpo.sh a MIG-form GPU UUID, which
+# its UUID->index mapping explicitly refuses to translate (RuntimeError,
+# job dies before writing the placeholder checkpoint.tar.gz -> Condor holds
+# it on a "transfer output files failure" that has nothing to do with the
+# real cause). Excluded here rather than in the script since a submit-time
+# match failure is cheaper than a job that starts and immediately dies.
 require_gpus = (GlobalMemoryMb >= $(gpu_mem_mb:40000)) && (Capability >= 8.0)
-requirements = (Target.HasCHTCStaging == true) && (Target.CUDADriverVersion >= 12.1)
+requirements = (Target.HasCHTCStaging == true) && (Target.CUDADriverVersion >= 12.1) && (regexp("MIG", Target.GPUs_DeviceName) == false)
 
 +WantGPULab   = true
 +WantFlocking = false

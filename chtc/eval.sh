@@ -232,7 +232,7 @@ else
         gsm8k|svamp)
             # short word problems — original baseline settings (apples-to-apples
             # with the existing GSM8K-quiz baseline of 63.8% accuracy).
-            PROMPT_LEN=768;  RESP_LEN=3072
+            PROMPT_LEN=768;  RESP_LEN=1024
             ;;
         math12k|math500)
             # MATH-style LaTeX problems — bump prompt budget; total = 4096.
@@ -299,20 +299,13 @@ python -m verl.trainer.main_generation_server \
     actor_rollout_ref.rollout.enable_prefix_caching=True \
     actor_rollout_ref.rollout.enforce_eager=True
 
-# --- Score the rollout, reusing the existing evaluators verbatim. ---
-RESULTS_JSON="${INITIAL_PWD}/eval_${VARIANT}.json"
-if [ "${VARIANT}" = "single" ]; then
-    bash "codebase/Single-Question Pipeline/evaluate_gsm8k_rollout.sh" \
-        "${OUT_PARQUET}" "${RESULTS_JSON}"
-else
-    python "codebase/Quiz Format Pipeline/evaluate_quiz_rollout.py" \
-        "${OUT_PARQUET}" "${RESULTS_JSON}"
-fi
-
-# --- Per-prompt metrics: response length distribution + accuracy ----
-# Writes <basename>_metrics.json + <basename>_per_prompt.csv next to OUT_PARQUET.
-# These are the inputs to scripts/compare_two_rollouts.py for paired analysis.
-echo "==> computing per-prompt metrics (length distribution)"
+# --- Score the rollout + per-prompt metrics -------------------------
+# Scoring uses the SAME core as the training rewards
+# (src/dynamic_reasoning/rewards/_core.py via compute_eval_metrics.py) so
+# training and eval numbers cannot drift. Writes <basename>_metrics.json
+# (accuracy + length distribution + fallback-strategy counts) and
+# <basename>_per_prompt.csv (inputs to scripts/compare_two_rollouts.py).
+echo "==> scoring rollout + computing per-prompt metrics"
 python scripts/compute_eval_metrics.py \
     "${OUT_PARQUET}" \
     --variant "${VARIANT}" \
@@ -320,6 +313,5 @@ python scripts/compute_eval_metrics.py \
 
 echo "==> done. Files transferring back:"
 echo "    ${OUT_PARQUET}"
-echo "    ${RESULTS_JSON}"
 echo "    ${INITIAL_PWD}/$(basename "${OUT_PARQUET}" .parquet)_metrics.json"
 echo "    ${INITIAL_PWD}/$(basename "${OUT_PARQUET}" .parquet)_per_prompt.csv"

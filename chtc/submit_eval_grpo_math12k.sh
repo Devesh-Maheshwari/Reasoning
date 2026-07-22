@@ -14,8 +14,7 @@
 # Result layout (per submitted run-name):
 #   chtc/results/eval-<model-key>-on-<variant>-r<resp>/{
 #       rollout_<variant>.parquet,
-#       eval_<variant>.json,                  # overall accuracy
-#       rollout_<variant>_metrics.json,       # length distribution + acc
+#       rollout_<variant>_metrics.json,       # accuracy + length distribution
 #       rollout_<variant>_per_prompt.csv      # per-row: correct + resp_tokens
 #   }
 #

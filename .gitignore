@@ -17,6 +17,10 @@ docs/
 
 evaluation_rollouts/
 datasets/
+logs/
+results/
+
+find_cases.py
 
 streaming_rl
 ruvector.db

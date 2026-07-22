@@ -37,6 +37,12 @@ from typing import Any
 
 LP_ALPHA = float(os.environ.get("LP_ALPHA", "1.0"))
 LP_T = int(os.environ.get("LP_T", "512"))
+# Must be the resolved local snapshot path, not the bare HF repo id —
+# AutoTokenizer.from_pretrained(repo_id) does a network HEAD request even
+# when fully cached, which HF_HUB_OFFLINE blocks (LocalEntryNotFoundError)
+# inside Ray reward-worker subprocesses. Same bug/fix as L1_TOKENIZER in
+# single_l1_exact.py / single_l1_max.py (see train_grpo.sh / train_ppo.sh).
+_TOKENIZER_ID = os.environ.get("LP_TOKENIZER", "Qwen/Qwen2.5-Math-1.5B-Instruct")
 
 _VERBOSE_CALLS = 10
 _call_count = 0
@@ -54,7 +60,7 @@ _log(f"[rewards/single_lp.py] MODULE LOADED  alpha={LP_ALPHA}  T={LP_T}")
 def _tokenizer():
     try:
         from transformers import AutoTokenizer
-        tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-Math-1.5B-Instruct")
+        tok = AutoTokenizer.from_pretrained(_TOKENIZER_ID)
         _log(f"[rewards/single_lp.py] loaded Qwen2.5-Math tokenizer (vocab={len(tok)})")
         return tok
     except Exception:

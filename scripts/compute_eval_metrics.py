@@ -16,12 +16,13 @@ Outputs (next to the parquet):
     <basename>_per_prompt.csv per-prompt rows for downstream paired analysis
 
 Variants:
-    --variant single   GSM8K single-question test set (1319 prompts).
-                       Scoring matches codebase/.../evaluate_gsm8k_rollout.sh
-                       (verl.utils.reward_score.math_verify with our
-                       multi-strategy fallback for last-\\boxed extraction).
-    --variant quiz     GSM8K matched quiz test set (263 quizzes × 5 questions).
-                       Scoring matches the multi-strategy quiz reward.
+    --variant single   single-question test set (1 ground truth per row).
+    --variant quiz     matched quiz test set (N ground truths per row).
+
+Scoring imports the SAME core the training rewards use
+(src/dynamic_reasoning/rewards/_core.py), so training and eval numbers come
+from one implementation. Per-row strategy tags land in the CSV; aggregate
+fallback counts land in the metrics JSON.
 """
 
 from __future__ import annotations
@@ -65,155 +66,28 @@ def _load_tokenizer(name: str = "Qwen/Qwen2.5-Math-1.5B-Instruct"):
         return None
 
 
-# Lazy-load math_verify. None => unavailable, fall back to numeric scoring
-# (gives correct results on numeric GT like GSM8K but underscores LaTeX GT).
-_MV_LOADED = False
-_MV_FN = None
+# Scoring: the SAME core used by the training rewards
+# (src/dynamic_reasoning/rewards/_core.py) — no separate eval implementation,
+# so training and eval cannot drift. _core depends only on math-verify (via
+# the guarded _mv_safe pool), not on verl.
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+from dynamic_reasoning.rewards import _core  # noqa: E402
 
 
-def _math_verify():
-    global _MV_LOADED, _MV_FN
-    if _MV_LOADED:
-        return _MV_FN
-    _MV_LOADED = True
-    try:
-        from verl.utils.reward_score.math_verify import compute_score as fn
-        fn(r"\boxed{1}", "1")  # probe — fails fast if math-verify pkg missing
-        _MV_FN = fn
-        print("[compute_eval_metrics] using verl math_verify (LaTeX-aware)", flush=True)
-    except Exception as e:
-        _MV_FN = None
-        print(f"[compute_eval_metrics] math_verify unavailable ({e}); "
-              "falling back to numeric-only scoring — LaTeX GT will be undercounted",
-              flush=True)
-    return _MV_FN
+def _score_single(response: str, ground_truth: str) -> tuple[bool, str, str]:
+    """Return (correct, predicted_str, strategy)."""
+    q = _core.score_questions(response, [str(ground_truth)], tag="eval-single")[0]
+    return q.score > 0.5, q.pred or "", q.strategy
 
 
-# Reward computation — mirrors src/dynamic_reasoning/rewards/{single,quiz}.py
-# but scoped to this script (no verl dependency required at analysis time).
-import re
-
-_BOXED_PREFIX = "\\boxed{"
-_NUM_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
-_GSM8K_FINAL_RE = re.compile(r"####\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)")
-
-
-def _last_boxed_inner(text: str) -> str | None:
-    idx = text.rfind(_BOXED_PREFIX)
-    if idx < 0:
-        return None
-    i = idx + len(_BOXED_PREFIX)
-    depth = 1
-    n = len(text)
-    start = i
-    while i < n and depth > 0:
-        c = text[i]
-        if c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start:i]
-        i += 1
-    return None
-
-
-def _all_boxed_inner(text: str) -> list[str]:
-    out, n, i = [], len(text), 0
-    while True:
-        idx = text.find(_BOXED_PREFIX, i)
-        if idx < 0:
-            break
-        j = idx + len(_BOXED_PREFIX)
-        depth, start = 1, j
-        while j < n and depth > 0:
-            c = text[j]
-            if c == "{":
-                depth += 1
-            elif c == "}":
-                depth -= 1
-                if depth == 0:
-                    out.append(text[start:j])
-                    j += 1
-                    break
-            j += 1
-        else:
-            j = idx + len(_BOXED_PREFIX)
-        i = j if j > idx + len(_BOXED_PREFIX) else idx + len(_BOXED_PREFIX)
-    return out
-
-
-def _extract_pred(text: str) -> str:
-    inner = _last_boxed_inner(text)
-    if inner is None:
-        return ""
-    nums = _NUM_RE.findall(inner)
-    return nums[0].replace(",", "") if nums else inner.strip()
-
-
-def _extract_gt_number(answer_text: str) -> str:
-    m = _GSM8K_FINAL_RE.search(answer_text)
-    if m:
-        return m.group(1).replace(",", "")
-    nums = _NUM_RE.findall(answer_text)
-    return nums[-1].replace(",", "") if nums else ""
-
-
-def _is_match(pred: str, gt: str) -> bool:
-    if not pred or not gt:
-        return False
-    try:
-        return abs(float(pred) - float(gt)) < 1e-6
-    except (ValueError, TypeError):
-        return pred.strip() == gt.strip()
-
-
-def _score_single(response: str, ground_truth: str) -> tuple[bool, str]:
-    """Return (correct, predicted_str)."""
-    pred = _extract_pred(response)
-    mv = _math_verify()
-    if mv is not None:
-        try:
-            # Mirror single.py: try full response first, then last-boxed slice.
-            s = float(mv(response, ground_truth))
-            if s < 0.5:
-                last_idx = response.rfind("\\boxed{")
-                if last_idx >= 0:
-                    s = float(mv(response[last_idx:], ground_truth))
-            return s > 0.5, pred
-        except Exception:
-            pass
-    return _is_match(pred, str(ground_truth)), pred
-
-
-def _score_quiz(response: str, ground_truths: list) -> tuple[int, list[tuple[str, str, bool]]]:
-    """Return (n_correct, per_q list of (pred, gt_raw, correct))."""
-    inners = _all_boxed_inner(response)
-    per_q: list[tuple[str, str, bool]] = []
-    n_correct = 0
-    mv = _math_verify()
-    for q_idx, gt_text in enumerate(ground_truths):
-        gt_raw = str(gt_text)
-        gt_num = _extract_gt_number(gt_raw)
-        if q_idx < len(inners):
-            inner = inners[q_idx]
-            nums = _NUM_RE.findall(inner)
-            pred = nums[0].replace(",", "") if nums else inner.strip()
-        else:
-            inner = None
-            pred = ""
-        ok = False
-        if mv is not None and inner is not None:
-            try:
-                ok = float(mv(f"\\boxed{{{inner}}}", gt_raw)) > 0.5
-            except Exception:
-                pass
-        if not ok:
-            ok = _is_match(pred, gt_num)
-        per_q.append((pred, gt_raw, ok))
-        if ok:
-            n_correct += 1
-    return n_correct, per_q
+def _score_quiz(response: str, ground_truths: list) -> tuple[int, list[tuple[str, str, bool, str]]]:
+    """Return (n_correct, per_q list of (pred, gt_raw, correct, strategy))."""
+    qscores = _core.score_questions(
+        response, [str(g) for g in ground_truths], tag="eval-quiz")
+    per_q = [(q.pred or "", str(gt), q.score > 0.5, q.strategy)
+             for q, gt in zip(qscores, ground_truths)]
+    return sum(1 for q in qscores if q.score > 0.5), per_q
 
 
 def main() -> int:
@@ -262,7 +136,7 @@ def main() -> int:
         if args.variant == "single":
             gt = _to_text(row["reward_model"]["ground_truth"]) \
                  if isinstance(row["reward_model"], dict) else _to_text(row["reward_model"])
-            ok, pred = _score_single(response, gt)
+            ok, pred, strategy = _score_single(response, gt)
             rows.append({
                 "idx": idx,
                 "char_len": char_len,
@@ -270,6 +144,7 @@ def main() -> int:
                 "predicted": pred,
                 "ground_truth": gt,
                 "correct": int(ok),
+                "strategy": strategy,
             })
             n_correct_total += int(ok)
             n_questions_total += 1
@@ -299,7 +174,8 @@ def main() -> int:
                 "token_len": tok_len,
                 "n_correct": n_correct,
                 "n_questions": len(gts),
-                "per_q": json.dumps(per_q),
+                "per_q": json.dumps(per_q),   # (pred, gt, correct, strategy) per question
+                "strategies": ";".join(p[3] for p in per_q),
             })
             n_correct_total += n_correct
             n_questions_total += len(gts)
@@ -331,6 +207,9 @@ def main() -> int:
         "accuracy": round(n_correct_total / n_questions_total, 4) if n_questions_total else None,
         "char_length": length_stats(char_lens),
         "token_length": length_stats(tok_lens) if tok_lens else None,
+        # How often each scoring strategy / fallback fired — the evidence for
+        # pruning unused fallbacks (see rewards/_core.py docstring).
+        "scoring_strategy_counts": _core.strategy_counters(),
     }
     json_out.write_text(json.dumps(metrics, indent=2))
     print(f"==> wrote {json_out}", flush=True)

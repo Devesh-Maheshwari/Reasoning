@@ -35,21 +35,27 @@ from __future__ import annotations
 import argparse
 import json
 import random
-import re
 import sys
 from pathlib import Path
-from typing import Optional
 
 import datasets
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+# GT/boxed extraction is imported from the scorer core so the builder and the
+# reward functions can never disagree on how an answer string is parsed.
+from dynamic_reasoning.rewards._core import (  # noqa: E402
+    extract_gt_number,
+    last_boxed_inner,
+)
 
 # Unified instruction block — IDENTICAL for single and quiz variants (quiz
 # just lists more "Question i:" blocks). One user message, no system role.
 # The explicit no-code clause targets the observed failure mode where
 # math-tuned base models drift into Python/SymPy mid-quiz; the label+box
 # clause matches the anchored per-question scoring in
-# src/dynamic_reasoning/rewards/quiz.py (_question_anchor_offsets).
+# src/dynamic_reasoning/rewards/_core.py (find_anchors_partial).
 INSTRUCTION = (
     "Please solve each question step by step using mathematical reasoning "
     "and equations; LaTeX notation is allowed.\n"
@@ -71,9 +77,14 @@ def build_prompt_content(questions: list[str], *, extra_instruction: str = "") -
     blocks = [f"Question {i}:\n{q.strip()}" for i, q in enumerate(questions, 1)]
     return header + "\n\n" + "\n\n".join(blocks)
 
-# L1 prompt augmentation suffix. Matches the L1 paper's "Think for N tokens."
+# L1 prompt augmentation line. Matches the L1 paper's "Think for N tokens."
 # convention; n_gold is interpolated per-row at build time and also stored in
 # extra_info["n_gold"] for the L1 reward fns to consume at training time.
+# NOTE: since the unified prompt (commit 97340a2) this line is appended as the
+# LAST line of the instruction block, BEFORE the "Question i:" blocks — it is
+# not a suffix at the end of the prompt. L1 checkpoints trained on parquets
+# built before that change saw a different prompt layout and are NOT
+# comparable to post-change runs.
 L1_PROMPT_TEMPLATE = "Think for {n_gold} tokens."
 
 # Per-dataset default n_max for L1 train/eval, matching the RESP_LEN table in
@@ -90,41 +101,18 @@ DATASET_L1_DEFAULT_N_MAX = {
 }
 
 
-# ---------- answer-extraction helpers (no verl dependency) ----------
-
-def _extract_last_boxed(text: str) -> Optional[str]:
-    """Last \\boxed{...} content; one level of brace nesting supported."""
-    text = str(text)
-    idx = text.rfind("\\boxed{")
-    if idx < 0:
-        return None
-    i = idx + len("\\boxed{")
-    depth, start, n = 1, i, len(text)
-    while i < n and depth > 0:
-        c = text[i]
-        if c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start:i]
-        i += 1
-    return None
-
+# ---------- answer-extraction helpers (delegating to the scorer core) ----------
 
 def _gsm8k_extract(answer_text: str) -> str:
-    """GSM8K answers terminate with '#### N'. Fall back to last number."""
-    m = re.search(r"####\s*(-?[0-9.,]+)", str(answer_text))
-    if m:
-        return m.group(1).replace(",", "").strip()
-    nums = re.findall(r"-?\d+(?:,\d{3})*(?:\.\d+)?", str(answer_text))
-    return nums[-1].replace(",", "") if nums else ""
+    """GSM8K answers terminate with '#### N'. Delegates to the scorer core's
+    extractor so builder and reward fns parse GTs identically."""
+    return extract_gt_number(str(answer_text))
 
 
 def _math_extract(solution_or_answer) -> str:
     """For MATH-style entries: prefer last \\boxed{}, fall back to raw answer field."""
     s = str(solution_or_answer)
-    box = _extract_last_boxed(s)
+    box = last_boxed_inner(s)
     if box:
         # MATH answers are sometimes pure numbers, sometimes LaTeX expressions.
         # For our reward fn (which uses math_verify with last-boxed fallback)
@@ -191,8 +179,8 @@ def build_single(
 ) -> int:
     """Build single-format parquet for a dataset/split.
 
-    If l1_augment=True, each row's prompt is suffixed with "Think for N tokens."
-    where N is sampled uniformly from [l1_n_min, l1_n_max], and N is stored in
+    If l1_augment=True, each row's instruction block gains the final line
+    "Think for N tokens." where N ~ U[l1_n_min, l1_n_max], and N is stored in
     extra_info["n_gold"] for the L1 reward fns to read at training time.
     The L1 RNG is seeded with (l1_seed, split) so prep is deterministic and
     cross-seed runs see different N samples when l1_seed varies.
@@ -213,13 +201,13 @@ def build_single(
     rng = random.Random(f"l1::{l1_seed}::{split}::{dataset_name}") if l1_augment else None
     if l1_augment:
         print(f"    L1-augment ON: n_gold ~ U[{l1_n_min}, {l1_n_max}], "
-              f"prompt suffix={L1_PROMPT_TEMPLATE!r}", flush=True)
+              f"instruction line={L1_PROMPT_TEMPLATE!r}", flush=True)
 
     rows: list[dict] = []
     skipped = 0
     for idx, ex in enumerate(ds):
         try:
-            question = str(adapter["question_fn"](ex)).strip()
+            question = _sanitize_text(str(adapter["question_fn"](ex)).strip())
             ground_truth = str(adapter["answer_fn"](ex)).strip()
             raw_answer = str(adapter["raw_answer_fn"](ex))
         except Exception:
@@ -323,7 +311,7 @@ def build_single_fixed_budgets(
     skipped = 0
     for idx, ex in enumerate(ds):
         try:
-            question = str(adapter["question_fn"](ex)).strip()
+            question = _sanitize_text(str(adapter["question_fn"](ex)).strip())
             ground_truth = str(adapter["answer_fn"](ex)).strip()
             raw_answer = str(adapter["raw_answer_fn"](ex))
         except Exception:
@@ -367,7 +355,11 @@ def build_single_fixed_budgets(
 
 
 def _sanitize_text(text) -> str:
-    """Normalize curly quotes to ASCII (carried over from the legacy quiz builder)."""
+    """Normalize curly quotes to ASCII. Applied to question text in BOTH
+    builders so single and quiz parquets carry byte-identical questions —
+    a curly-vs-straight apostrophe tokenizes differently and would ride
+    along as a hidden variable in single-vs-quiz format comparisons.
+    (build_quiz re-applies it defensively for parquets built pre-fix.)"""
     if text is None:
         return ""
     text = str(text)

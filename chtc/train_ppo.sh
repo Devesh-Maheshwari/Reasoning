@@ -19,7 +19,7 @@ set -euo pipefail
 # shellcheck disable=SC1091
 source .env
 
-VARIANT="${1:?usage: train_ppo.sh <single|quiz> [<dataset>] [<lp_alpha>] [<run_name>] [<model>] [<seed>] [<l1_mode>]}"
+VARIANT="${1:?usage: train_ppo.sh <single|quiz> [<dataset>] [<lp_alpha>] [<run_name>] [<model>] [<seed>] [<l1_mode>] [<n_gpus>] [<gpu_mem_mb>]}"
 DATASET="${2:-${DATASET:-gsm8k}}"
 # Length-penalty alpha. 0 or unset => standard rewards/single.py | quiz.py.
 # >0 => rewards/single_lp.py | quiz_lp.py (both variants).
@@ -40,12 +40,18 @@ export PYTHONHASHSEED="${SEED}"
 # exact => single_l1_exact.py (Eq 1). max => single_l1_max.py (Eq 2).
 # L1 modes require parquets built with --l1-augment (extra_info.n_gold).
 export L1_MODE="${7:-${L1_MODE:-off}}"
+# GPU topology knobs — same rationale as train_grpo.sh: pure systems/scheduling
+# parameters, never touch the locked algorithmic knobs (lr, kl, BATCH, etc).
+N_GPUS="${8:-${N_GPUS:-1}}"
+GPU_MEM_MB="${9:-${GPU_MEM_MB:-40000}}"
 case "${VARIANT}" in single|quiz) ;; *) echo "ERROR: variant must be single|quiz"; exit 1 ;; esac
 case "${L1_MODE}" in off|exact|max) ;; *) echo "ERROR: L1_MODE must be off|exact|max"; exit 1 ;; esac
 if [ "${L1_MODE}" != "off" ] && [ "${VARIANT}" != "single" ]; then
     echo "ERROR: L1_MODE=${L1_MODE} only supported for VARIANT=single."
     exit 1
 fi
+case "${N_GPUS}" in ''|*[!0-9]*) echo "ERROR: n_gpus must be a positive integer, got '${N_GPUS}'"; exit 1 ;; esac
+[ "${N_GPUS}" -ge 1 ] || { echo "ERROR: n_gpus must be >= 1, got ${N_GPUS}"; exit 1; }
 
 export USER="${CHTC_USER:-runner}"
 export LOGNAME="${USER}"
@@ -58,6 +64,8 @@ echo "DATASET:     ${DATASET}"
 echo "LP_ALPHA:    ${LP_ALPHA}"
 echo "MODEL_PATH:  ${MODEL_PATH}"
 echo "SEED:        ${SEED}"
+echo "N_GPUS:      ${N_GPUS}"
+echo "GPU_MEM_MB:  ${GPU_MEM_MB}"
 
 export HOME=$_CONDOR_SCRATCH_DIR
 export HF_HOME=$_CONDOR_SCRATCH_DIR/hf_home
@@ -69,13 +77,70 @@ export XDG_CACHE_HOME=$_CONDOR_SCRATCH_DIR/xdg_cache
 export WANDB_DIR=$_CONDOR_SCRATCH_DIR/wandb
 export RAY_TMPDIR=/tmp/ray_$USER
 
-if [[ "${CUDA_VISIBLE_DEVICES:-}" =~ ^(GPU-|MIG-) ]]; then
-    echo "[info] remapping CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES}' -> '0'"
-    export CUDA_VISIBLE_DEVICES=0
+# ---- GPU UUID -> numeric index mapping ----------------------------------
+# Same bug/fix as train_grpo.sh: HTCondor hands us UUID-form device(s) (e.g.
+# "GPU-516b...,GPU-0d4d..."); the old code collapsed this to a hardcoded "0",
+# silently discarding every GPU past the first on multi-GPU jobs. Map each
+# UUID to its real nvidia-smi index instead of guessing by list position —
+# HTCondor's assignment order isn't guaranteed to match nvidia-smi's index
+# order, so a positional "0,1,...,N-1" substitution can point at the wrong
+# physical GPU on a shared node.
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+ORIGINAL_CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-}"
+if [[ -z "${ORIGINAL_CUDA_VISIBLE_DEVICES}" ]]; then
+    echo "ERROR: CUDA_VISIBLE_DEVICES is empty; HTCondor did not expose any GPU."
+    exit 1
 fi
+if [[ "${ORIGINAL_CUDA_VISIBLE_DEVICES}" =~ ^(GPU-|MIG-) ]]; then
+    echo "[info] Condor GPU allocation: ${ORIGINAL_CUDA_VISIBLE_DEVICES}"
+    CUDA_VISIBLE_DEVICES="$(ORIGINAL_CUDA_VISIBLE_DEVICES="${ORIGINAL_CUDA_VISIBLE_DEVICES}" python - <<'PYGPU'
+import os
+import subprocess
+
+assigned = [i.strip() for i in os.environ["ORIGINAL_CUDA_VISIBLE_DEVICES"].split(",") if i.strip()]
+if any(item.startswith("MIG-") for item in assigned):
+    raise RuntimeError("MIG UUIDs assigned; only full-GPU UUID translation is supported.")
+
+raw = subprocess.check_output(
+    ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader,nounits"], text=True,
+)
+uuid_to_index = {}
+for line in raw.splitlines():
+    index, uuid = [part.strip() for part in line.split(",", 1)]
+    uuid_to_index[uuid] = index
+
+numeric = []
+for device in assigned:
+    matches = [idx for uuid, idx in uuid_to_index.items() if uuid == device or uuid.startswith(device)]
+    if len(matches) != 1:
+        raise RuntimeError(f"Could not uniquely map assigned GPU {device!r}. Mapping: {uuid_to_index}")
+    numeric.append(matches[0])
+print(",".join(numeric))
+PYGPU
+)"
+    export CUDA_VISIBLE_DEVICES
+    echo "[info] numeric CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
+else
+    echo "[info] numeric CUDA_VISIBLE_DEVICES already provided: ${CUDA_VISIBLE_DEVICES}"
+fi
+IFS=',' read -r -a GPU_LIST <<< "${CUDA_VISIBLE_DEVICES}"
+ACTUAL_N_GPUS="${#GPU_LIST[@]}"
+(( ACTUAL_N_GPUS >= 1 )) || { echo "ERROR: failed to determine the number of assigned GPUs."; exit 1; }
+echo "[info] ACTUAL_N_GPUS=${ACTUAL_N_GPUS}"
+
+if [ "${N_GPUS}" -ne "${ACTUAL_N_GPUS}" ]; then
+    echo "ERROR: n_gpus arg=${N_GPUS} but HTCondor assigned ${ACTUAL_N_GPUS} GPU(s) (${ORIGINAL_CUDA_VISIBLE_DEVICES})."
+    exit 1
+fi
+N_GPUS="${ACTUAL_N_GPUS}"
 
 export VLLM_USAGE_DISABLE=1
 export OUTLINES_CACHE_DIR=/tmp/.outlines
+# Do NOT set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True here: verl's
+# vLLM server uses a custom CUDA memory pool (sleep/wake), and expandable
+# segments are incompatible with memory pools — the engine asserts at startup
+# (pytorch#147851; killed job 8895429 on 2026-07-19). OOM headroom comes from
+# ROLLOUT_GPU_UTIL instead.
 
 # Ray miscounts available memory inside the verl container (it sees ~80GB
 # regardless of HTCondor's request_memory cgroup limit). Without this,
@@ -197,6 +262,21 @@ print(local)
 PY
 )"
 echo "==> resolved model path: ${MODEL_PATH}"
+
+# LP/L1 reward files (single_lp.py, quiz_lp.py, single_l1_exact.py,
+# single_l1_max.py) each load their own tokenizer for token-length counting.
+# They must use this SAME resolved local path, not the bare HF repo id —
+# AutoTokenizer.from_pretrained(repo_id) internally resolves "main" -> commit
+# hash via a network HEAD request even when fully cached, which HF_HUB_OFFLINE
+# below blocks (LocalEntryNotFoundError). Confirmed by reproduction (see
+# train_grpo.sh) — same bug, same fix, this script hits it identically.
+export L1_TOKENIZER="${MODEL_PATH}"
+# single_lp.py had no override at all (hardcoded bare repo id) — same bug,
+# confirmed on the GRPO side (qwen-grpo-single-lp03-s42, 2026-07-20: 100% of
+# reward workers hit the offline-mode failure, response_length/mean
+# collapsed 300->37 tokens). Fixed in the reward file; wire it here too.
+export LP_TOKENIZER="${MODEL_PATH}"
+
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 
@@ -299,6 +379,70 @@ else
 fi
 echo "==> budgets: PROMPT_LEN=${PROMPT_LEN}  RESP_LEN=${RESP_LEN}  BATCH=${BATCH}"
 
+# --- GPU parallelism / memory tier ---------------------------------------------
+# Same mechanism as train_grpo.sh, but PPO uses rollout.n=1 (not 8) — verified
+# against verl source: both actor_rollout_ref.actor.ppo_mini_batch_size and
+# critic.ppo_mini_batch_size are normalized the same way
+# (*= rollout_n; //= n_gpus, fsdp_workers.py ActorRolloutRefWorker AND
+# CriticWorker), and critic.ppo_mini_batch_size/critic.rollout_n both default
+# to Hydra interpolations of the actor's values
+# (${oc.select:actor_rollout_ref.actor.ppo_mini_batch_size,256} /
+# ${oc.select:actor_rollout_ref.rollout.n,1}), so the actor's BATCH/ROLLOUT_N
+# below applies identically to the critic without a separate computation.
+# With rollout.n=1 there's much less headroom than GRPO's rollout.n=8 case —
+# e.g. BATCH=16 (single) -> mini_batch_per_gpu caps out much lower per GPU,
+# and some N_GPUS values simply won't divide evenly (rejected below, same as
+# GRPO) rather than silently mis-training.
+ROLLOUT_N=1
+MINI_BATCH=$((BATCH / 2))
+NORMALIZED_MINI_BATCH=$(( MINI_BATCH * ROLLOUT_N ))
+if [ $(( NORMALIZED_MINI_BATCH % N_GPUS )) -ne 0 ]; then
+    echo "ERROR: verl's normalized ppo_mini_batch_size=${MINI_BATCH}*${ROLLOUT_N}=${NORMALIZED_MINI_BATCH}"
+    echo "       is not divisible by n_gpus=${N_GPUS}. Pick a divisor of ${NORMALIZED_MINI_BATCH} for n_gpus."
+    exit 1
+fi
+MINI_BATCH_PER_GPU=$(( NORMALIZED_MINI_BATCH / N_GPUS ))
+
+# Offload/micro-batch/vLLM tier, same rationale as train_grpo.sh (verified
+# there: dp_actor.py's per-micro-batch loss rescaling makes this a pure
+# systems knob). PPO colocates actor+critic+ref (one more full model than
+# GRPO's actor+ref), so its resident no-offload state is ~51GB vs GRPO's
+# ~27GB — the vLLM share must be much smaller. 0.6 was live-DISPROVEN on
+# 2026-07-19: qwen-ppo-single-s42 OOM'd an A100-80G during rollout
+# (78.88GiB in use; the same config only "passed" for quiz because that job
+# landed on a 141GB H200). Live-measured at 0.4 (job 8895592, gpu2003
+# A100-80G, 20 steps + 3 vals): peak 76.2GiB of 79.25 — fits, but only
+# ~3GiB headroom, and RL response-length growth over 500 steps plus the
+# 2.3x-longer math12k budgets would eat that. The vLLM share is dataset-
+# tiered below; util cuts are speed-free for PPO (rollout.n=1, BATCH<=16
+# never fills even the 0.3 pool; the 1319-row val set queues in ~11GB KV).
+if [ "${GPU_MEM_MB}" -ge 80000 ]; then
+    FSDP_PARAM_OFFLOAD=false
+    FSDP_OPTIM_OFFLOAD=false
+    _tier_micro_bsz=4
+    case "${DATASET}" in
+        # 3.5k-token budgets (2560+1024 quiz / 2048+1024 single): update-
+        # phase logits/logprob buffers grow ~5GiB vs gsm8k — take the
+        # training-side margin.
+        math12k|math500) ROLLOUT_GPU_UTIL=0.3  ;;
+        # gsm8k/svamp (~1.5k-token budgets): measured 76.2GiB peak @0.4;
+        # 0.35 adds ~4GiB slack against late-training length growth.
+        *)               ROLLOUT_GPU_UTIL=0.35 ;;
+    esac
+else
+    FSDP_PARAM_OFFLOAD=true
+    FSDP_OPTIM_OFFLOAD=true
+    _tier_micro_bsz=1
+    ROLLOUT_GPU_UTIL=0.5
+fi
+PPO_MICRO_BSZ="${_tier_micro_bsz}"
+while [ "${PPO_MICRO_BSZ}" -gt 1 ] && [ $(( MINI_BATCH_PER_GPU % PPO_MICRO_BSZ )) -ne 0 ]; do
+    PPO_MICRO_BSZ=$((PPO_MICRO_BSZ / 2))
+done
+LOGPROB_MICRO_BSZ="${PPO_MICRO_BSZ}"
+echo "==> GPU tier: N_GPUS=${N_GPUS} GPU_MEM_MB=${GPU_MEM_MB}  mini_batch_per_gpu=${MINI_BATCH_PER_GPU}"
+echo "    fsdp_offload(param/optim)=${FSDP_PARAM_OFFLOAD}/${FSDP_OPTIM_OFFLOAD}  micro_bsz(ppo/logprob)=${PPO_MICRO_BSZ}/${LOGPROB_MICRO_BSZ}  rollout.gpu_memory_utilization=${ROLLOUT_GPU_UTIL}"
+
 # --- L1 config sanity banner (all 4 knobs in one place) -----------------------
 # n_min/n_max come from the parquet (build-time truth); alpha/delta/T from the
 # reward-selection block above. Cross-checks that the dataset you're training on
@@ -376,34 +520,34 @@ python -m verl.trainer.main_ppo \
     actor_rollout_ref.model.enable_gradient_checkpointing=true \
     actor_rollout_ref.model.use_remove_padding=true \
     actor_rollout_ref.actor.optim.lr=1e-6 \
-    actor_rollout_ref.actor.ppo_mini_batch_size=$((BATCH/2)) \
-    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
+    actor_rollout_ref.actor.ppo_mini_batch_size=${MINI_BATCH} \
+    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${PPO_MICRO_BSZ} \
     actor_rollout_ref.actor.data_loader_seed=${SEED} \
-    actor_rollout_ref.actor.fsdp_config.param_offload=true \
-    actor_rollout_ref.actor.fsdp_config.optimizer_offload=true \
+    actor_rollout_ref.actor.fsdp_config.param_offload=${FSDP_PARAM_OFFLOAD} \
+    actor_rollout_ref.actor.fsdp_config.optimizer_offload=${FSDP_OPTIM_OFFLOAD} \
     actor_rollout_ref.actor.fsdp_config.seed=${SEED} \
     actor_rollout_ref.rollout.name=vllm \
     actor_rollout_ref.rollout.temperature=1.0 \
     actor_rollout_ref.rollout.prompt_length=${PROMPT_LEN} \
     actor_rollout_ref.rollout.response_length=${RESP_LEN} \
-    actor_rollout_ref.rollout.gpu_memory_utilization=0.4 \
+    actor_rollout_ref.rollout.gpu_memory_utilization=${ROLLOUT_GPU_UTIL} \
     actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
     actor_rollout_ref.rollout.dtype=bfloat16 \
-    actor_rollout_ref.rollout.n=1 \
-    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
+    actor_rollout_ref.rollout.n=${ROLLOUT_N} \
+    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=${LOGPROB_MICRO_BSZ} \
     actor_rollout_ref.rollout.val_kwargs.do_sample=False \
     actor_rollout_ref.rollout.val_kwargs.temperature=0 \
     actor_rollout_ref.rollout.val_kwargs.top_k=-1 \
     actor_rollout_ref.rollout.val_kwargs.top_p=1.0 \
     actor_rollout_ref.rollout.val_kwargs.n=1 \
-    actor_rollout_ref.ref.fsdp_config.param_offload=true \
-    actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
+    actor_rollout_ref.ref.fsdp_config.param_offload=${FSDP_PARAM_OFFLOAD} \
+    actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${LOGPROB_MICRO_BSZ} \
     critic.optim.lr=1e-5 \
     critic.model.path="${MODEL_PATH}" \
-    critic.ppo_micro_batch_size_per_gpu=1 \
+    critic.ppo_micro_batch_size_per_gpu=${PPO_MICRO_BSZ} \
     critic.data_loader_seed=${SEED} \
-    critic.model.fsdp_config.param_offload=true \
-    critic.model.fsdp_config.optimizer_offload=true \
+    critic.model.fsdp_config.param_offload=${FSDP_PARAM_OFFLOAD} \
+    critic.model.fsdp_config.optimizer_offload=${FSDP_OPTIM_OFFLOAD} \
     critic.model.fsdp_config.seed=${SEED} \
     algorithm.kl_ctrl.kl_coef=0.001 \
     custom_reward_function.path="${REWARD_PATH_ABS}" \
@@ -411,15 +555,15 @@ python -m verl.trainer.main_ppo \
     hydra.job.chdir=False \
     trainer.logger=['console','wandb'] \
     trainer.val_before_train=True \
-    trainer.test_freq=50 \
-    trainer.n_gpus_per_node=1 \
+    trainer.test_freq=500 \
+    trainer.n_gpus_per_node=${N_GPUS} \
     trainer.nnodes=1 \
     trainer.save_freq=500 \
     trainer.max_actor_ckpt_to_keep=2 \
     trainer.max_critic_ckpt_to_keep=2 \
     trainer.total_training_steps=500 \
     trainer.total_epochs=25 \
-    trainer.project_name=dynamic-reasoning-v2-math \
+    trainer.project_name=dynamic-reasoning-v3-math\
     trainer.experiment_name="ppo-${VARIANT}-${RUN_NAME}" \
     trainer.default_local_dir="${CKPT_DIR}"
 TRAIN_EXIT=$?

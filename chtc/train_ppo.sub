@@ -9,6 +9,7 @@
 #   model     HuggingFace model id or local path
 #   seed      verl data-loader / FSDP seed (default 42)
 #   l1_mode   off | exact | max — selects L1 reward formulation
+#   request_cpus/request_memory_gb  scaled by n_gpus (submit_train_ppo.sh)
 #
 # Container: same verl image as GRPO. PPO needs a critic on top of the
 # actor — request a bit more memory than the GRPO sub.
@@ -18,7 +19,7 @@ container_image = docker://verlai/verl:vllm012.latest
 
 executable   = train_ppo.sh
 initial_dir  = $(results_dir)
-arguments    = $(variant) $(dataset) $(lp_alpha) $(run_name) $(model) $(seed) $(l1_mode)
+arguments    = $(variant) $(dataset) $(lp_alpha) $(run_name) $(model) $(seed) $(l1_mode) $(n_gpus) $(gpu_mem_mb)
 
 log    = ../../$(log_dir)/job.log
 output = ../../$(log_dir)/job.out
@@ -32,8 +33,15 @@ transfer_input_files    = .env, train_ppo.sh, chtc_ckpt_tar_name.sh
 # real ckpt lives on /staging.
 transfer_output_files   = checkpoint.tar.gz
 
-request_cpus   = 4
-request_memory = 144GB
+# request_cpus/request_memory scale with n_gpus, same rationale as
+# train_grpo.sub. PPO's per-GPU memory need is NOT independently measured
+# (unlike GRPO's, which was confirmed live at 75.5GB for N_GPUS=2/80GB-tier)
+# — it's a reasoned bump over GRPO's formula to account for the critic's
+# extra FSDP-sharded model (roughly another actor's worth of params +
+# optimizer state colocated per GPU). Verify live before trusting for a
+# larger model or many GPUs.
+request_cpus   = $(request_cpus:4)
+request_memory = $(request_memory_gb:150)GB
 # PPO has actor + critic + ref + rollout in scratch; bump disk to match
 # (or exceed) GRPO's 300GB to avoid mid-run OOM during checkpoint saves.
 request_disk   = 150GB
@@ -42,8 +50,14 @@ request_gpus = $(n_gpus)
 # GPU memory floor is parametric: submit_train_ppo.sh passes gpu_mem_mb.
 # Defaults to 40000 (40GB) when unset, so 1.5B runs schedule as before.
 # Larger models (Gemma-2, Llama-3.2-3B) pass 80000 to require an 80GB card.
+# MIG slices satisfy the memory/capability floor but hand train_ppo.sh a
+# MIG-form GPU UUID, which its UUID->index mapping explicitly refuses to
+# translate (RuntimeError before the placeholder checkpoint.tar.gz is
+# written -> Condor holds on a "transfer output files failure" that
+# obscures the real cause). See train_grpo.sub for the same fix + the
+# 2026-07-20 incident (gpu2011).
 require_gpus = (GlobalMemoryMb >= $(gpu_mem_mb:40000)) && (Capability >= 8.0)
-requirements = (Target.HasCHTCStaging == true) && (Target.CUDADriverVersion >= 12.1)
+requirements = (Target.HasCHTCStaging == true) && (Target.CUDADriverVersion >= 12.1) && (regexp("MIG", Target.GPUs_DeviceName) == false)
 
 +WantGPULab   = true
 +WantFlocking = false
