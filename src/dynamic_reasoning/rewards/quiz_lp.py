@@ -20,6 +20,8 @@ group-relative Kimi k1.5 length reward.
 Tunable via env vars:
     LP_ALPHA   (default 1.0)
     LP_T       (default 512)
+    LP_TOKENIZER  HF id or resolved local model path for token counting
+                  (set by the training launcher to the selected model)
 """
 
 from __future__ import annotations
@@ -32,6 +34,10 @@ from typing import Any
 
 LP_ALPHA = float(os.environ.get("LP_ALPHA", "1.0"))
 LP_T = int(os.environ.get("LP_T", "512"))
+# Use the tokenizer belonging to the policy being trained. The launcher
+# resolves the model to a local snapshot before enabling offline mode and
+# exports that path as LP_TOKENIZER for Ray reward-worker subprocesses.
+_TOKENIZER_ID = os.environ.get("LP_TOKENIZER", "Qwen/Qwen2.5-Math-1.5B-Instruct")
 
 _VERBOSE_CALLS = 10
 _call_count = 0
@@ -42,15 +48,18 @@ def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-_log(f"[rewards/quiz_lp.py] MODULE LOADED  alpha={LP_ALPHA}  T={LP_T}")
+_log(
+    f"[rewards/quiz_lp.py] MODULE LOADED  alpha={LP_ALPHA}  T={LP_T}  "
+    f"tokenizer={_TOKENIZER_ID}"
+)
 
 
 @lru_cache(maxsize=1)
 def _tokenizer():
     try:
         from transformers import AutoTokenizer
-        tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-Math-1.5B-Instruct")
-        _log(f"[rewards/quiz_lp.py] loaded Qwen2.5-Math tokenizer (vocab={len(tok)})")
+        tok = AutoTokenizer.from_pretrained(_TOKENIZER_ID)
+        _log(f"[rewards/quiz_lp.py] loaded tokenizer (vocab={len(tok)})")
         return tok
     except Exception:
         _log("[rewards/quiz_lp.py] tokenizer load failed; using char/3.5 fallback:")

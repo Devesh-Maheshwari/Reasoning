@@ -15,6 +15,7 @@ Exit code 0 = pass, 1 = fail. Run inside the verl container during
 
 from __future__ import annotations
 
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -195,6 +196,27 @@ def diagnose_math_verify() -> None:
         _print(f"  verl.utils.reward_score.math_verify.compute_score(...) = {result}")
     except Exception as e:
         _print(f"  verl.utils.reward_score.math_verify: NOT AVAILABLE ({e})")
+
+
+def test_lp_tokenizer_selection() -> None:
+    """Both LP rewards must count with the tokenizer selected by the launcher."""
+    from dynamic_reasoning.rewards import quiz_lp, single_lp
+
+    expected = os.environ.get(
+        "LP_TOKENIZER", "Qwen/Qwen2.5-Math-1.5B-Instruct"
+    )
+    _print(
+        "  lp-tokenizer "
+        f"single={single_lp._TOKENIZER_ID!r} quiz={quiz_lp._TOKENIZER_ID!r}"
+    )
+    assert single_lp._TOKENIZER_ID == expected, (
+        "single_lp ignored LP_TOKENIZER: "
+        f"expected {expected!r}, got {single_lp._TOKENIZER_ID!r}"
+    )
+    assert quiz_lp._TOKENIZER_ID == expected, (
+        "quiz_lp ignored LP_TOKENIZER: "
+        f"expected {expected!r}, got {quiz_lp._TOKENIZER_ID!r}"
+    )
 
 
 def test_thread_safety() -> None:
@@ -618,6 +640,7 @@ def main() -> int:
         test_single()
         test_single_label_variants()
         test_quiz()
+        test_lp_tokenizer_selection()
         test_quiz_partial_anchor()
         test_numeric_gate_latex_gt()
         test_missing_middle_anchor()

@@ -271,10 +271,11 @@ echo "==> resolved model path: ${MODEL_PATH}"
 # below blocks (LocalEntryNotFoundError). Confirmed by reproduction (see
 # train_grpo.sh) — same bug, same fix, this script hits it identically.
 export L1_TOKENIZER="${MODEL_PATH}"
-# single_lp.py had no override at all (hardcoded bare repo id) — same bug,
-# confirmed on the GRPO side (qwen-grpo-single-lp03-s42, 2026-07-20: 100% of
-# reward workers hit the offline-mode failure, response_length/mean
-# collapsed 300->37 tokens). Fixed in the reward file; wire it here too.
+# The LP rewards used to hardcode the 1.5B Math tokenizer. That also caused
+# offline-mode failures in reward workers (confirmed on the GRPO side:
+# qwen-grpo-single-lp03-s42, 2026-07-20) and made cross-size/family token
+# counts depend on the wrong model. Both single_lp.py and quiz_lp.py now use
+# this selected, pre-warmed snapshot.
 export LP_TOKENIZER="${MODEL_PATH}"
 
 export HF_HUB_OFFLINE=1

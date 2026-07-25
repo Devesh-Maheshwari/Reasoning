@@ -22,6 +22,8 @@ lazily and cached.
 Tunable via env vars:
     LP_ALPHA   (default 1.0)
     LP_T       (default 512)
+    LP_TOKENIZER  HF id or resolved local model path for token counting
+                  (set by the training launcher to the selected model)
 
 This is the §5.5 "explicit length-penalized PPO single-question RL"
 baseline, intended as a direct contrast to our quiz-format approach.
@@ -53,7 +55,10 @@ def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-_log(f"[rewards/single_lp.py] MODULE LOADED  alpha={LP_ALPHA}  T={LP_T}")
+_log(
+    f"[rewards/single_lp.py] MODULE LOADED  alpha={LP_ALPHA}  T={LP_T}  "
+    f"tokenizer={_TOKENIZER_ID}"
+)
 
 
 @lru_cache(maxsize=1)
@@ -61,7 +66,7 @@ def _tokenizer():
     try:
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(_TOKENIZER_ID)
-        _log(f"[rewards/single_lp.py] loaded Qwen2.5-Math tokenizer (vocab={len(tok)})")
+        _log(f"[rewards/single_lp.py] loaded tokenizer (vocab={len(tok)})")
         return tok
     except Exception:
         _log("[rewards/single_lp.py] tokenizer load failed; using char/3.5 fallback:")

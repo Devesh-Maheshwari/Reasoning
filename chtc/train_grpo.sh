@@ -299,11 +299,9 @@ echo "==> resolved model path: ${MODEL_PATH}"
 # path resolution above exists to avoid for the main model load. Confirmed by
 # reproducing: bare repo id fails offline post-prewarm, local path succeeds.
 export L1_TOKENIZER="${MODEL_PATH}"
-# single_lp.py had no override at all (hardcoded bare repo id) — hit the
-# exact same offline-mode failure 100% of the time (7/7 reward workers,
-# qwen-grpo-single-lp03-s42, 2026-07-20), collapsing response_length/mean
-# 300->37 tokens by step ~140 before the run was killed. Fixed in the
-# reward file to read this var; wire it here the same way as L1_TOKENIZER.
+# Both LP rewards use the selected, pre-warmed model snapshot for token
+# counting. This avoids offline network lookups and keeps cross-size/family
+# length penalties aligned with the policy tokenizer.
 export LP_TOKENIZER="${MODEL_PATH}"
 
 export HF_HUB_OFFLINE=1
