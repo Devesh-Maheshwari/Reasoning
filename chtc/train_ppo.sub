@@ -9,7 +9,10 @@
 #   model     HuggingFace model id or local path
 #   seed      verl data-loader / FSDP seed (default 42)
 #   l1_mode   off | exact | max — selects L1 reward formulation
-#   request_cpus/request_memory_gb  scaled by n_gpus (submit_train_ppo.sh)
+#   req_cpus/mem_gb  scaled by n_gpus (submit_train_ppo.sh). Deliberately NOT
+#             named request_cpus/request_memory: a submit variable sharing a
+#             name with the submit command it feeds is self-referential, and
+#             Condor silently falls back to its own default (1 CPU) instead.
 #
 # Container: same verl image as GRPO. PPO needs a critic on top of the
 # actor — request a bit more memory than the GRPO sub.
@@ -40,11 +43,16 @@ transfer_output_files   = checkpoint.tar.gz
 # extra FSDP-sharded model (roughly another actor's worth of params +
 # optimizer state colocated per GPU). Verify live before trusting for a
 # larger model or many GPUs.
-request_cpus   = $(request_cpus:4)
-request_memory = $(request_memory_gb:150)GB
-# PPO has actor + critic + ref + rollout in scratch; bump disk to match
-# (or exceed) GRPO's 300GB to avoid mid-run OOM during checkpoint saves.
-request_disk   = 150GB
+request_cpus   = $(req_cpus:4)
+request_memory = $(mem_gb:140)GB
+# Matches train_grpo.sub's 120GB. PPO's checkpoint is larger (critic on top of
+# actor), but 120GB was sized for GRPO's worst case — 3 ckpts briefly
+# co-existing during save_freq pruning — and PPO's save_freq keeps the same
+# pruning window, so peak scratch is comparable. The extra 30GB the previous
+# 150GB bought was not free: scratch is the scarcest dimension on the H100/H200
+# nodes (gpu4004 advertises well under 40GB free), and asking for it excluded
+# slots GRPO was matching. Raise it again only with a measured peak.
+request_disk   = 120GB
 
 request_gpus = $(n_gpus)
 # GPU memory floor is parametric: submit_train_ppo.sh passes gpu_mem_mb.

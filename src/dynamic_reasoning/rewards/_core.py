@@ -48,6 +48,8 @@ Segment scoring ladder (ordered; first rung to credit wins):
   c. math_verify(raw segment) — ONLY when the segment contains no box at
      all: an unboxed-but-correct answer is credited; a committed (boxed)
      wrong answer is never rescued by stray text elsewhere in the segment.
+     Skipped entirely when allow_raw_rescue=False (training rewards), where
+     credit requires a boxed answer; eval keeps it on for correctness-only.
 math_verify runs through rewards/_mv_safe.py (process pool, timeouts, memory
 cap — see the July 2026 post-mortem in that file). No verl dependency.
 
@@ -246,17 +248,13 @@ def score_segment(segment: str, gt_raw: str, *,
         return 0.0, None, "none"
 
     inner = last_boxed_inner(segment)
-    # Reported prediction is the RAW box content (e.g. "\frac{14}{3}"), not the
-    # first integer inside it. The old `nums[0]` mangled every non-integer
-    # answer in the CSV/debug output: "\frac{14}{3}" -> "14",
-    # "(3, \frac{\pi}{2})" -> "3", "\begin{pmatrix}-2\\-14\end{pmatrix}" -> "-2".
-    # The numeric value the simple_numeric rung needs stays separate as
-    # `pred_num`, so this reporting fix leaves scoring byte-for-byte unchanged.
+    # `pred` (reported) is the RAW box content; `pred_num` (numeric rung) is the
+    # box value only when the WHOLE box is a plain number, units normalized.
+    # Both replace an older `nums[0]` that took the first integer ANYWHERE in the
+    # box: that mangled the reported prediction for every non-integer answer
+    # ("\frac{14}{3}" -> "14", "(3, \frac{\pi}{2})" -> "3") AND let a plain GT of
+    # 14 false-match \boxed{\frac{14}{3}} — box_as_plain_number returns None there.
     pred = inner.strip() if inner else None
-    # Numeric fallback uses the box value ONLY when the WHOLE box is a plain
-    # number (units normalized). The old `nums[0]` took the first integer
-    # *anywhere* in the box, so \boxed{\frac{14}{3}} yielded "14" and
-    # false-matched a plain GT of 14; box_as_plain_number returns None there.
     pred_num = box_as_plain_number(inner)
 
     if (_mv(last_boxed_slice(segment), gt_raw) or 0.0) > 0.5:

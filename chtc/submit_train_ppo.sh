@@ -47,6 +47,23 @@ L1_MODE="${8:-${L1_MODE:-off}}"
 # (40GB) keeps 1.5B scheduling unchanged; larger models (Gemma-2, Llama-3.2-3B)
 # set GPU_MEM_MB=80000 to require an 80GB card (avoids 40GB OOM at ref-logprob).
 GPU_MEM_MB="${GPU_MEM_MB:-40000}"
+# CPU scales with n_gpus, same 4/GPU ratio as submit_train_grpo.sh. Without
+# this the .sub falls back to its own default and Condor lands on 1 CPU, which
+# starves Ray/FSDP/vLLM plus the reward-scoring pool.
+REQUEST_CPUS="${REQUEST_CPUS:-$((4 * N_GPUS))}"
+# Host memory mirrors submit_train_grpo.sh's formula (120GB base for fixed
+# Ray/dashboard/idle-worker overhead, plus a per-GPU increment for one more
+# WorkerDict + vLLM engine pair) with the per-GPU term bumped +5GB over GRPO's
+# to cover PPO's critic — another FSDP-sharded model + optimizer state
+# colocated per GPU. As with GRPO, the 40GB tier gets the larger increment
+# because FSDP CPU-offload puts Adam's fp32 state on host RAM there.
+# Neither PPO number is measured live; GRPO's 80GB-tier figure is (75.5GB RSS
+# at N_GPUS=2). Verify before trusting for a larger model or many GPUs.
+if [ "${GPU_MEM_MB}" -ge 80000 ]; then
+    REQUEST_MEMORY_GB="${REQUEST_MEMORY_GB:-$((120 + 20 * N_GPUS))}"
+else
+    REQUEST_MEMORY_GB="${REQUEST_MEMORY_GB:-$((120 + 40 * N_GPUS))}"
+fi
 
 case "${VARIANT}" in single|quiz) ;; *) echo "ERROR: variant must be single|quiz"; exit 1 ;; esac
 case "${L1_MODE}" in off|exact|max) ;; *) echo "ERROR: L1_MODE must be off|exact|max"; exit 1 ;; esac
@@ -70,7 +87,9 @@ condor_submit train_ppo.sub \
     model="${MODEL}" \
     seed="${SEED}" \
     l1_mode="${L1_MODE}" \
-    gpu_mem_mb="${GPU_MEM_MB}"
+    gpu_mem_mb="${GPU_MEM_MB}" \
+    req_cpus="${REQUEST_CPUS}" \
+    mem_gb="${REQUEST_MEMORY_GB}"
 
 echo ""
 echo "==> submitted PPO ${VARIANT} on ${DATASET}."
@@ -80,6 +99,9 @@ echo "    lp_alpha:   ${LP_ALPHA}"
 echo "    model:      ${MODEL}"
 echo "    seed:       ${SEED}"
 echo "    l1_mode:    ${L1_MODE}"
+echo "    n_gpus:     ${N_GPUS}"
+echo "    gpu_mem_mb: ${GPU_MEM_MB}"
+echo "    cpus/mem:   ${REQUEST_CPUS} cpus / ${REQUEST_MEMORY_GB}GB"
 if [ "${L1_MODE}" != "off" ]; then
     echo "    reward:     L1-${L1_MODE} (arxiv 2503.04697)"
 elif awk -v a="${LP_ALPHA}" 'BEGIN { exit !(a+0 > 0) }'; then
