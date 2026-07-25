@@ -4,8 +4,8 @@
 #   1. tar the repo (minus git / venv / caches / large outputs) into
 #      <repo>.tar.gz
 #   2. scp the tarball to /staging/$CHTC_USER/
-#   3. rsync chtc/ to ~/<repo>/chtc/ on the head node so submit_*.sh
-#      scripts are immediately runnable there.
+#   3. rsync chtc/ and rebuttal/ to ~/<repo>/ on the head node so submit
+#      scripts and rebuttal sweep drivers are immediately runnable there.
 #
 # Run from anywhere; this script cd's to the repo root on its own.
 
@@ -52,6 +52,9 @@ ssh "${CHTC_USER}@${HOST}" "mkdir -p ~/${REPO_NAME}"
 
 echo "==> rsync chtc/ to ~/${REPO_NAME}/chtc/"
 rsync -avz "${REPO_NAME}/chtc" "${CHTC_USER}@${HOST}:~/${REPO_NAME}/"
+
+echo "==> rsync rebuttal/ to ~/${REPO_NAME}/rebuttal/"
+rsync -avz "${REPO_NAME}/rebuttal" "${CHTC_USER}@${HOST}:~/${REPO_NAME}/"
 
 rm "${REPO_NAME}.tar.gz"
 echo ""
